@@ -145,6 +145,8 @@ export default function dotfiles(bb: BbPluginApi) {
         const { value } = await probe(machine.id, false);
         if (value.running) throw new PluginCliError("A dotfiles update is already running.", { code: "update_blocked" });
         if (!value.ok || !value.checkout) throw new PluginCliError(value.reason ?? "Could not check the source.", { code: "update_blocked" });
+        const reason = blockedReason(value.checkout, null);
+        if (reason) throw new PluginCliError(reason, { code: "update_blocked" });
         target = value.checkout.latest;
       }
       const callSignal = signal ? AbortSignal.any([signal, lifecycle.signal]) : lifecycle.signal;
@@ -224,7 +226,8 @@ export default function dotfiles(bb: BbPluginApi) {
           const lines = rows.map((row) => {
             const result = row.lastUpdate;
             const failure = result?.outcome === "failed" ? `  ${result.tail.at(-1) ?? ""}` : "";
-            const last = result ? `  Last update ${result.outcome} (exit ${result.exitCode})${failure}` : "";
+            const last = result?.outcome === "noop" ? "  Last update already current"
+              : result ? `  Last update ${result.outcome} (exit ${result.exitCode})${failure}` : "";
             const checked = row.targets ? `  Targets checked ${new Date(row.targets.checkedAt).toISOString()}` : "  Targets unchecked";
             const paths = row.targets?.editedPaths.map((path) => `  ${JSON.stringify(path)}`) ?? [];
             if (row.targets && row.targets.editedTargets > paths.length) paths.push("  Additional edited paths omitted");

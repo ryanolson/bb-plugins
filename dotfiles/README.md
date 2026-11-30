@@ -4,6 +4,8 @@ Dotfiles checks the chezmoi checkout for [dynamo-dotfiles](https://github.com/ry
 
 Only Ryan starts updates or changes holds. This is a rule for agents. BB cannot tell an agent from the app when either calls the plugin RPC. An update can install packages and BB plugins.
 
+The host entry needs Node.js 22.13 or later for `node:sqlite`. On an older runtime without that module, the machine shows **Blocked (The machine did not answer the dotfiles status check.)**.
+
 ## Commands
 
 ```sh
@@ -31,7 +33,7 @@ Opening Dotfiles settings or clicking **Check now** checks target files. The upd
 
 An update refuses a hold, a dirty source, ahead or diverged history, local target edits, a checkout off `main`, or a changed upstream SHA. When HEAD matches upstream but targets are pending, the row still offers **Update** if the safety checks pass.
 
-The updater records its start before preflight, which lets the host acknowledge it before slow checks run. It records refusals as failed results. It pulls with fast-forward only, then runs `chezmoi apply --no-tty` with a 15-minute limit. It verifies HEAD and target status after apply.
+The updater records its start before preflight, which lets the host acknowledge it before slow checks run. It records refusals as failed results and preserves retry eligibility for the same commit. If the checkout and targets are already current, it records a no-op. Otherwise it pulls with fast-forward only, then runs `chezmoi apply --no-tty` with a 15-minute limit. It verifies HEAD and target status after apply.
 
 `~/.local/state/bb-dotfiles/result.json` stores the last outcome, exit code, and a short tail of stage messages. Target checks include edited paths. All command output, diffs, and file contents stay private.
 

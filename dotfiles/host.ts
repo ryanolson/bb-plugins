@@ -171,9 +171,10 @@ export async function runDetachedUpdate(input: unknown) {
   const state = updateState(process.env);
   if (!state.start(record)) return;
   const target = record.target;
+  const previous = state.observe().lastUpdate;
   const tail: string[] = [];
   let exitCode = 0;
-  let canRetry = false;
+  let canRetry = previous?.target === target && previous.outcome === "failed" && previous.canRetry !== false;
   let targets: TargetCheck | undefined;
   const trackCommand = (pid: number) => state.trackCommand(record.id, pid);
 
@@ -186,8 +187,12 @@ export async function runDetachedUpdate(input: unknown) {
     targets = await inspectTargets(run);
     const targetRefusal = blockedReason(checkout, targets);
     if (targetRefusal) throw new CommandError(1, targetRefusal);
-    if (!needsUpdate(checkout, targets, state.observe().lastUpdate)) {
-      throw new CommandError(1, "The dotfiles are already current.");
+    if (!needsUpdate(checkout, targets, previous)) {
+      state.finish({
+        ...record, outcome: "noop", exitCode: 0, finishedAt: Date.now(),
+        tail: ["The dotfiles are already current."], canRetry: false, targets,
+      });
+      return;
     }
 
     const readHead = async () => parseSha(await run("git rev-parse", "git", ["-C", source, "rev-parse", "HEAD"]));

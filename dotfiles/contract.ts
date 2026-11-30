@@ -21,7 +21,7 @@ const targetCheck = z.object({
 });
 export const runRecord = z.object({ id: z.uuid(), target: sha, startedAt: count });
 export const updateResult = runRecord.extend({
-  outcome: z.enum(["passed", "failed"]),
+  outcome: z.enum(["passed", "failed", "noop"]),
   exitCode: count,
   finishedAt: count,
   tail: z.array(z.string().max(200)).max(6),

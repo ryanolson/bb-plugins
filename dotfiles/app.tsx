@@ -105,7 +105,8 @@ function DotfilesSettings() {
                   <td className="px-3 py-3">
                     {row.lastUpdate ? (
                       <div className="space-y-1">
-                        <div>{row.lastUpdate.outcome === "passed" ? "Passed" : `Failed (exit ${row.lastUpdate.exitCode})`}</div>
+                        <div>{row.lastUpdate.outcome === "noop" ? "Already current"
+                          : row.lastUpdate.outcome === "passed" ? "Passed" : `Failed (exit ${row.lastUpdate.exitCode})`}</div>
                         <time className="block text-xs text-muted-foreground" dateTime={new Date(row.lastUpdate.finishedAt).toISOString()}>
                           {new Date(row.lastUpdate.finishedAt).toLocaleString()}
                         </time>

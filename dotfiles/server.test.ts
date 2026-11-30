@@ -159,3 +159,29 @@ test("CLI status refreshes Git and leaves target rendering to explicit app check
   assert.equal((await cli.run(["status", "--json"], {})).exitCode, 0);
   assert.deepEqual(calls.map((call) => call.input), [{ targets: false }]);
 });
+
+for (const [git, reason] of [
+  [{ dirty: true }, /dirty/i],
+  [{ ahead: 1 }, /ahead/i],
+  [{ diverged: true }, /diverged/i],
+  [{ onMain: false }, /branch main/i],
+] as const) {
+  test(`CLI checks the ${Object.keys(git)[0]} Git blocker before starting an update`, async () => {
+    const { cli, calls } = await fixture(async () => ({ ...behind, checkout: { ...behind.checkout, ...git } }));
+    const result = await cli.run(["update", "--machine", "spark-p", "--yes"], {});
+    assert.notEqual(result.exitCode, 0);
+    assert.match(result.stderr, reason);
+    assert.deepEqual(calls.map(({ method, input }) => [method, input]), [["status", { targets: false }]]);
+  });
+}
+
+test("CLI status reports an already-current run as a no-op", async () => {
+  const { cli } = await fixture(async () => ({
+    ...behind,
+    checkout: { ...behind.checkout, current: latest, behind: 0 },
+    lastUpdate: { outcome: "noop", exitCode: 0, tail: ["The dotfiles are already current."] },
+  }));
+  const result = await cli.run(["status"], {});
+  assert.match(result.stdout, /Last update already current/);
+  assert.doesNotMatch(result.stdout, /failed/i);
+});

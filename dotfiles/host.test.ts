@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { needsUpdate } from "./contract.ts";
 
 const hostEntry = new URL(process.env.DOTFILES_TEST_HOST_ENTRY ?? "./host.ts", import.meta.url).href;
 const runId = "b05515b2-7324-4e90-8af0-1a1ec78fcd29";
@@ -398,4 +399,46 @@ test("edited target rows cannot expose non-path output", async (t) => {
   assert.equal(status.targets, null);
   assert.match(status.targetError ?? "", /could not read.*path/i);
   assert.doesNotMatch(JSON.stringify(status), /opaque diagnostic/);
+});
+
+
+test("a preflight refusal preserves an interrupted update for the same SHA", async (t) => {
+  const f = fixture(t);
+  mkdirSync(dirname(f.activePath), { recursive: true });
+  writeFileSync(f.activePath, JSON.stringify({
+    id: runId, target: f.initial, startedAt: Date.now(), pid: process.pid,
+    bootId: "a-different-boot", birth: null, commandPid: null,
+  }));
+  const client = await host(f);
+  assert.equal((await client.status(false)).lastUpdate?.canRetry, true);
+
+  f.mark("source/untracked");
+  const reply = await client.update(f.initial);
+  assert.equal(reply.ok, true);
+  await until(async () => (await client.status(false)).lastUpdate?.id === reply.id ? true : undefined);
+  f.unmark("source/untracked");
+
+  const clean = await client.status(false);
+  assert.ok(clean.checkout);
+  assert.equal(clean.targets, null);
+  assert.equal(clean.lastUpdate?.outcome, "failed");
+  assert.match(clean.lastUpdate?.tail.at(-1) ?? "", /dirty/i);
+  assert.equal(clean.lastUpdate?.canRetry, true);
+  assert.equal(needsUpdate(clean.checkout, clean.targets, clean.lastUpdate), true);
+  assert.equal(maybeRead(join(f.root, "apply-argv")), undefined);
+});
+
+test("a clean, already-current checkout records a no-op with exit zero", async (t) => {
+  const f = fixture(t);
+  const client = await host(f);
+  const reply = await client.update(f.initial);
+  assert.equal(reply.ok, true);
+  const result = await until(async () => {
+    const status = await client.status(false);
+    return status.lastUpdate?.id === reply.id ? status.lastUpdate : undefined;
+  });
+  assert.equal(result.outcome, "noop");
+  assert.equal(result.exitCode, 0);
+  assert.match(result.tail.at(-1) ?? "", /already current/i);
+  assert.equal(maybeRead(join(f.root, "apply-argv")), undefined);
 });
