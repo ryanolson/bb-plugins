@@ -60,6 +60,21 @@ A lease frees its GPUs only when a host reports its namespace gone. A claimed le
 
 In Audit the canary proves only its own entry. During a Kyverno outage, a refused create proves one of the two entries, not both. Scaling the Kyverno admission controller to 0 deletes every Kyverno webhook: the probe reads not armed, the GPUs stay charged, and the cause says so.
 
+## WCIE/NVCF QA deployments
+
+Register a deployment before triggering `launch_nvcf_test`; its GPUs count against the same type limits as Kubernetes leases. Bind the function IDs as soon as the pipeline prints them.
+
+```
+bb k8s nvcf register --cluster <c> --name <name> --hours <h> [--gpus <n>] [--mr-iid <iid> --mr-url <url> --branch qa/<name>]
+bb k8s nvcf bind <nvcf_id> --function-id <uuid> --version-id <uuid> [--mr-iid <iid>] [--branch qa/<name>]
+bb k8s nvcf show <nvcf_id>
+bb k8s nvcf list [--all] [--json]
+bb k8s nvcf renew <nvcf_id>
+bb k8s nvcf release <nvcf_id>
+```
+
+States: `pending` (registered before function IDs are bound), `active` (function and version bound), `revoking` (expired or its thread is gone), `releasing` (returned by its owner or the panel), and `released`/`torn-down` (teardown complete; GPUs free). The first four states stay charged. Teardown uses `wcie-nvcf-guard down`: it undeploys gracefully, waits for `INACTIVE`, closes the draft MR, and deletes the QA branch. `complete: false` means NVCF is still draining and the next tick retries; it never frees GPUs early. A 403 raises `nvcf_undeploy_forbidden` for a WCIE teammate; the plugin keeps inspecting and finishes automatically once the function is inactive and the MR is closed.
+
 ## Flags of the fence
 
 - `fence_disarmed`: a teardown found the fence not armed, with the guard's cause.

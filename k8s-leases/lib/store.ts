@@ -6,7 +6,7 @@
 // with it: this is what keeps two hosts from taking the same GPUs, and two
 // writers from holding one slot.
 import type Database from "better-sqlite3";
-import { CHARGED, type LeaseState } from "./contract.ts";
+import { CHARGED, NVCF_CHARGED, type LeaseState, type NvcfState } from "./contract.ts";
 import { own } from "./own.ts";
 import { Refusal } from "./refusal.ts";
 import type { Config } from "./settings.ts";
@@ -103,6 +103,53 @@ CREATE UNIQUE INDEX leases_claim_seq ON leases(context, namespace, claim_seq) WH
   // start it again at 1 below the seq the gate already holds.
   `DROP INDEX leases_claim_seq;
 CREATE UNIQUE INDEX leases_claim_seq_namespace ON leases(namespace, claim_seq) WHERE claim_seq IS NOT NULL`,
+  // Version 5: WCIE/NVCF QA deployments. They share the GPU limits with Kubernetes leases; the two
+  // live-target indexes make one charged row own a function version or a merge request.
+  `CREATE TABLE nvcf_deployments (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    cluster TEXT NOT NULL,
+    org TEXT NOT NULL,
+    team TEXT NOT NULL,
+    name TEXT NOT NULL,
+    function_id TEXT,
+    version_id TEXT,
+    mr_iid INTEGER,
+    mr_url TEXT,
+    gitlab_project TEXT NOT NULL,
+    branch TEXT,
+    gpu_type TEXT NOT NULL,
+    gpus INTEGER NOT NULL CHECK (gpus > 0),
+    hours REAL NOT NULL CHECK (hours > 0),
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    renewals INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL CHECK (state IN ('pending','active','revoking','releasing','released','torn-down')),
+    reason TEXT,
+    revoked_at INTEGER,
+    ended_at INTEGER,
+    nvcf_status TEXT,
+    mr_state TEXT,
+    last_host TEXT,
+    last_checked_at INTEGER,
+    failures INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    down_first_at INTEGER,
+    stuck_flagged INTEGER NOT NULL DEFAULT 0
+  );
+CREATE INDEX nvcf_state ON nvcf_deployments(state);
+CREATE UNIQUE INDEX nvcf_live_fn ON nvcf_deployments(function_id, version_id)
+  WHERE function_id IS NOT NULL AND version_id IS NOT NULL AND state IN ('pending','active');
+CREATE UNIQUE INDEX nvcf_live_mr ON nvcf_deployments(gitlab_project, mr_iid)
+  WHERE mr_iid IS NOT NULL AND state IN ('pending','active');
+CREATE TABLE nvcf_extensions (
+    deployment_id TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    minutes REAL NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('panel','renew')),
+    expires_before INTEGER NOT NULL,
+    expires_after INTEGER NOT NULL
+  )`,
 ];
 
 export interface LeaseRow {
@@ -226,6 +273,66 @@ export interface FlagRow {
   cleared_at: number | null;
 }
 
+export interface NvcfDeploymentRow {
+  id: string;
+  thread_id: string;
+  cluster: string;
+  org: string;
+  team: string;
+  name: string;
+  function_id: string | null;
+  version_id: string | null;
+  mr_iid: number | null;
+  mr_url: string | null;
+  gitlab_project: string;
+  branch: string | null;
+  gpu_type: string;
+  gpus: number;
+  hours: number;
+  created_at: number;
+  expires_at: number;
+  renewals: number;
+  state: NvcfState;
+  reason: string | null;
+  revoked_at: number | null;
+  ended_at: number | null;
+  nvcf_status: string | null;
+  mr_state: string | null;
+  last_host: string | null;
+  last_checked_at: number | null;
+  failures: number;
+  last_error: string | null;
+  down_first_at: number | null;
+  stuck_flagged: number;
+}
+
+export interface NvcfRegisterRequest {
+  id: string;
+  thread: string;
+  cluster: string;
+  org: string;
+  team: string;
+  name: string;
+  functionId: string | null;
+  versionId: string | null;
+  mrIid: number | null;
+  mrUrl: string | null;
+  gitlabProject: string;
+  branch: string | null;
+  gpuType: string;
+  gpus: number;
+  hours: number;
+}
+
+export interface NvcfExtensionRow {
+  deployment_id: string;
+  at: number;
+  minutes: number;
+  source: "panel" | "renew";
+  expires_before: number;
+  expires_after: number;
+}
+
 export interface AcquireRequest {
   id: string;
   thread: string;
@@ -264,6 +371,7 @@ export interface StoreOptions {
 export const FAILURES_BEFORE_FLAG = 3;
 
 const LIVE = `state IN (${CHARGED.map((s) => `'${s}'`).join(",")})`;
+const NVCF_LIVE = `state IN (${NVCF_CHARGED.map((s) => `'${s}'`).join(",")})`;
 
 /** Lease times are whole seconds, so they survive an `expires-at` written without milliseconds. */
 export function wholeSecond(ms: number): number {
@@ -281,8 +389,25 @@ export function createStore(db: Db, now: () => number, options: StoreOptions = {
     liveOn: db.prepare<[string, string], LeaseRow>(`SELECT * FROM leases WHERE context = ? AND namespace = ? AND ${LIVE}`),
     // Two kube contexts can reach one cluster: the namespace UID is the namespace.
     liveUid: db.prepare<[string], LeaseRow>(`SELECT * FROM leases WHERE uid = ? AND ${LIVE}`),
-    used: db.prepare<[string], { used: number | null }>(`SELECT SUM(gpus) AS used FROM leases WHERE gpu_type = ? AND ${LIVE}`),
-    usedAll: db.prepare<[], { gpu_type: string; used: number }>(`SELECT gpu_type, SUM(gpus) AS used FROM leases WHERE ${LIVE} GROUP BY gpu_type`),
+    used: db.prepare<[string, string], { used: number | null }>(
+      `SELECT SUM(gpus) AS used FROM (
+         SELECT gpus FROM leases WHERE gpu_type = ? AND ${LIVE}
+         UNION ALL
+         SELECT gpus FROM nvcf_deployments WHERE gpu_type = ? AND ${NVCF_LIVE}
+       )`,
+    ),
+    nvcfGet: db.prepare<[string], NvcfDeploymentRow>("SELECT * FROM nvcf_deployments WHERE id = ?"),
+    nvcfLive: db.prepare<[], NvcfDeploymentRow>(`SELECT * FROM nvcf_deployments WHERE ${NVCF_LIVE} ORDER BY created_at, id`),
+    nvcfEnded: db.prepare<[], NvcfDeploymentRow>(`SELECT * FROM nvcf_deployments WHERE NOT ${NVCF_LIVE} ORDER BY COALESCE(ended_at, created_at) DESC, id LIMIT 200`),
+    nvcfLiveThread: db.prepare<[string], NvcfDeploymentRow>("SELECT * FROM nvcf_deployments WHERE thread_id = ? AND state IN ('pending','active')"),
+    nvcfExtensions: db.prepare<[string], NvcfExtensionRow>("SELECT * FROM nvcf_extensions WHERE deployment_id = ? ORDER BY at"),
+    usedAll: db.prepare<[], { gpu_type: string; used: number }>(
+      `SELECT gpu_type, SUM(gpus) AS used FROM (
+         SELECT gpu_type, gpus FROM leases WHERE ${LIVE}
+         UNION ALL
+         SELECT gpu_type, gpus FROM nvcf_deployments WHERE ${NVCF_LIVE}
+       ) GROUP BY gpu_type`,
+    ),
     byThread: db.prepare<[string], LeaseRow>("SELECT * FROM leases WHERE thread_id = ? AND state = 'active'"),
     extensions: db.prepare<[string], ExtensionRow>("SELECT * FROM extensions WHERE lease_id = ? ORDER BY at"),
     heartbeats: db.prepare<[], HeartbeatRow>("SELECT * FROM heartbeats ORDER BY host_id"),
@@ -363,6 +488,26 @@ export function createStore(db: Db, now: () => number, options: StoreOptions = {
     return row;
   }
 
+
+  function mustGetNvcf(id: string): NvcfDeploymentRow {
+    const row = q.nvcfGet.get(id);
+    if (row === undefined) throw new Refusal("nvcf_not_found", `No NVCF deployment ${id}.`);
+    return row;
+  }
+
+  function ownedNvcf(id: string, thread: string | undefined): NvcfDeploymentRow {
+    const row = mustGetNvcf(id);
+    if (thread === undefined || thread !== row.thread_id) {
+      throw new Refusal("not_your_thread", `NVCF deployment ${id} belongs to ${row.thread_id}; only that thread may use it.`);
+    }
+    return row;
+  }
+
+  function nvcfSweepExpired(): void {
+    const t = now();
+    db.prepare("UPDATE nvcf_deployments SET state = 'revoking', reason = 'expired', revoked_at = ? WHERE state IN ('pending','active') AND expires_at <= ?").run(t, t);
+  }
+
   function freshHeartbeat(windowMs: number, hosts: readonly string[]): boolean {
     const since = now() - windowMs;
     return q.heartbeats.all().some((row) => hosts.includes(row.host_id) && row.last_ok_at !== null && row.last_ok_at > since);
@@ -374,6 +519,7 @@ export function createStore(db: Db, now: () => number, options: StoreOptions = {
 
   return {
     sweepExpired,
+    nvcfSweepExpired,
 
     /** The lease, after the expiry sweep, so an expired lease never reads as active. */
     get(id: string, cfg: Config): LeaseRow {
@@ -409,7 +555,7 @@ export function createStore(db: Db, now: () => number, options: StoreOptions = {
     },
 
     used(gpuType: string): number {
-      return q.used.get(gpuType)?.used ?? 0;
+      return q.used.get(gpuType, gpuType)?.used ?? 0;
     },
 
     usedAll(): Map<string, number> {
@@ -432,7 +578,7 @@ export function createStore(db: Db, now: () => number, options: StoreOptions = {
         const held = q.liveOn.get(req.context, req.namespace) ?? q.liveUid.get(req.uid);
         if (held !== undefined) throw new Refusal("namespace_leased", `${req.namespace} on ${req.cluster} already has lease ${held.id} (${held.state}).`);
         const limit = own(cfg.limits, req.gpuType) ?? 0;
-        const used = q.used.get(req.gpuType)?.used ?? 0;
+        const used = q.used.get(req.gpuType, req.gpuType)?.used ?? 0;
         if (used + req.gpus > limit) {
           throw new Refusal("over_limit", `${req.gpus} ${req.gpuType} GPUs would make ${used + req.gpus}; the limit is ${limit} (${used} held).`);
         }
@@ -518,7 +664,7 @@ export function createStore(db: Db, now: () => number, options: StoreOptions = {
           });
         }
         const limit = own(cfg.limits, req.gpuType) ?? 0;
-        const used = q.used.get(req.gpuType)?.used ?? 0;
+        const used = q.used.get(req.gpuType, req.gpuType)?.used ?? 0;
         if (used + req.gpus > limit) {
           throw new Refusal("over_limit", `${req.gpus} ${req.gpuType} GPUs would make ${used + req.gpus}; the limit is ${limit} (${used} held).`);
         }
@@ -796,6 +942,165 @@ export function createStore(db: Db, now: () => number, options: StoreOptions = {
 
     extensions(id: string): ExtensionRow[] {
       return q.extensions.all(id);
+    },
+
+    /** Register an NVCF deployment, charging its GPUs in the same atomic check as Kubernetes leases. */
+    nvcfRegister(req: NvcfRegisterRequest, cfg: Config, heartbeatWindowMs: number): NvcfDeploymentRow {
+      return db.transaction(() => {
+        sweepExpired(cfg.graceMs);
+        nvcfSweepExpired();
+        if (req.hours * 3_600_000 > cfg.maxLeaseMs) throw new Refusal("lease_too_long", `An NVCF deployment runs at most ${cfg.maxLeaseMs / 3_600_000} h.`);
+        if (!freshHeartbeat(heartbeatWindowMs, cfg.hosts)) {
+          throw new Refusal("enforcement_unhealthy", `No enforcement host has sent a heartbeat in ${heartbeatWindowMs / 60_000} minutes.`);
+        }
+        const limit = own(cfg.limits, req.gpuType) ?? 0;
+        if ((q.used.get(req.gpuType, req.gpuType)?.used ?? 0) + req.gpus > limit) {
+          throw new Refusal("gpu_limit", `${req.gpuType} capacity is ${q.used.get(req.gpuType, req.gpuType)?.used ?? 0}/${limit}; ${req.gpus} more would exceed it.`);
+        }
+        const fnLive = req.functionId !== null && req.versionId !== null
+          ? db.prepare<[string, string], { id: string }>(`SELECT id FROM nvcf_deployments WHERE function_id = ? AND version_id = ? AND ${NVCF_LIVE}`).get(req.functionId, req.versionId)
+          : undefined;
+        if (fnLive !== undefined) throw new Refusal("nvcf_target_in_use", `${req.functionId}:${req.versionId} is already charged to ${fnLive.id}.`);
+        const mrLive = req.mrIid !== null
+          ? db.prepare<[string, number], { id: string }>(`SELECT id FROM nvcf_deployments WHERE gitlab_project = ? AND mr_iid = ? AND ${NVCF_LIVE}`).get(req.gitlabProject, req.mrIid)
+          : undefined;
+        if (mrLive !== undefined) throw new Refusal("nvcf_target_in_use", `MR ${req.mrIid} in ${req.gitlabProject} is already charged to ${mrLive.id}.`);
+        const t = now();
+        db.prepare(
+          `INSERT INTO nvcf_deployments (id, thread_id, cluster, org, team, name, function_id, version_id, mr_iid, mr_url, gitlab_project, branch, gpu_type, gpus, hours, created_at, expires_at, state)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          req.id, req.thread, req.cluster, req.org, req.team, req.name, req.functionId, req.versionId, req.mrIid, req.mrUrl, req.gitlabProject,
+          req.branch, req.gpuType, req.gpus, req.hours, t, wholeSecond(t + req.hours * 3_600_000), req.functionId !== null && req.versionId !== null ? "active" : "pending",
+        );
+        return mustGetNvcf(req.id);
+      }).immediate();
+    },
+
+    nvcfBind(id: string, thread: string | undefined, patch: { functionId: string; versionId: string; mrIid?: number | null; mrUrl?: string | null; branch?: string | null }): NvcfDeploymentRow {
+      return db.transaction(() => {
+        const row = ownedNvcf(id, thread);
+        if (row.state !== "pending" && row.state !== "active") throw new Refusal("deployment_not_active", `NVCF deployment ${id} is ${row.state}.`);
+        const usedBy = db.prepare<[string, string, string], { id: string }>(`SELECT id FROM nvcf_deployments WHERE function_id = ? AND version_id = ? AND id <> ? AND ${NVCF_LIVE}`).get(patch.functionId, patch.versionId, id);
+        if (usedBy !== undefined) throw new Refusal("nvcf_target_in_use", `${patch.functionId}:${patch.versionId} is already charged to ${usedBy.id}.`);
+        const mrIid = patch.mrIid === undefined ? row.mr_iid : patch.mrIid;
+        if (mrIid !== null) {
+          const mrUsed = db.prepare<[string, number, string], { id: string }>(`SELECT id FROM nvcf_deployments WHERE gitlab_project = ? AND mr_iid = ? AND id <> ? AND ${NVCF_LIVE}`).get(row.gitlab_project, mrIid, id);
+          if (mrUsed !== undefined) throw new Refusal("nvcf_target_in_use", `MR ${mrIid} in ${row.gitlab_project} is already charged to ${mrUsed.id}.`);
+        }
+        db.prepare(
+          `UPDATE nvcf_deployments SET function_id = ?, version_id = ?, mr_iid = ?, mr_url = ?, branch = ?, state = 'active' WHERE id = ?`,
+        ).run(
+          patch.functionId,
+          patch.versionId,
+          mrIid,
+          patch.mrUrl === undefined ? row.mr_url : patch.mrUrl,
+          patch.branch === undefined ? row.branch : patch.branch,
+          id,
+        );
+        return mustGetNvcf(id);
+      }).immediate();
+    },
+
+    nvcfGet(id: string): NvcfDeploymentRow {
+      return mustGetNvcf(id);
+    },
+
+    nvcfFind(id: string): NvcfDeploymentRow | undefined {
+      return q.nvcfGet.get(id);
+    },
+
+    nvcfLive(): NvcfDeploymentRow[] {
+      return q.nvcfLive.all();
+    },
+
+    nvcfAll(): NvcfDeploymentRow[] {
+      return [...q.nvcfLive.all(), ...q.nvcfEnded.all()];
+    },
+
+    nvcfLiveForThread(threadId: string): NvcfDeploymentRow[] {
+      return q.nvcfLiveThread.all(threadId);
+    },
+
+    nvcfExtensions(id: string): NvcfExtensionRow[] {
+      return q.nvcfExtensions.all(id);
+    },
+
+    nvcfRenew(id: string, thread: string | undefined, cfg: Config): NvcfDeploymentRow {
+      return db.transaction(() => {
+        nvcfSweepExpired();
+        const row = ownedNvcf(id, thread);
+        if (row.state !== "pending" && row.state !== "active") throw new Refusal("deployment_not_active", `NVCF deployment ${id} is ${row.state}.`);
+        if (row.renewals >= cfg.maxRenewals) throw new Refusal("renewals_used", `NVCF deployment ${id} has used its ${cfg.maxRenewals} renewal(s).`);
+        const t = now();
+        const after = wholeSecond(Math.min(row.expires_at + row.hours * 3_600_000, t + cfg.maxLeaseMs));
+        if (after <= row.expires_at) throw new Refusal("renew_not_needed", `NVCF deployment ${id} already runs until ${new Date(row.expires_at).toISOString()}; a renewal would not add time.`);
+        db.prepare("UPDATE nvcf_deployments SET expires_at = ?, renewals = renewals + 1 WHERE id = ?").run(after, id);
+        db.prepare("INSERT INTO nvcf_extensions (deployment_id, at, minutes, source, expires_before, expires_after) VALUES (?, ?, ?, 'renew', ?, ?)").run(id, t, (after - row.expires_at) / 60_000, row.expires_at, after);
+        return mustGetNvcf(id);
+      }).immediate();
+    },
+
+    nvcfExtend(id: string, minutes: number, cfg: Config): NvcfDeploymentRow {
+      return db.transaction(() => {
+        nvcfSweepExpired();
+        const row = mustGetNvcf(id);
+        if (row.state !== "pending" && row.state !== "active") throw new Refusal("deployment_not_active", `NVCF deployment ${id} is ${row.state}, so it cannot be extended.`);
+        if (minutes * 60_000 > cfg.maxExtendMs) throw new Refusal("extension_too_long", `One extension adds at most ${cfg.maxExtendMs / 3_600_000} h.`);
+        const after = wholeSecond(row.expires_at + minutes * 60_000);
+        db.prepare("UPDATE nvcf_deployments SET expires_at = ? WHERE id = ?").run(after, id);
+        db.prepare("INSERT INTO nvcf_extensions (deployment_id, at, minutes, source, expires_before, expires_after) VALUES (?, ?, ?, 'panel', ?, ?)").run(id, now(), minutes, row.expires_at, after);
+        addFlag(id, "extended", `NVCF deployment ${id} (${row.name}) extended by ${minutes} min from the panel, to ${new Date(after).toISOString()}.`);
+        return mustGetNvcf(id);
+      }).immediate();
+    },
+
+    nvcfRelease(id: string, thread: string | undefined, opts: { allowPanel?: boolean } = {}): NvcfDeploymentRow {
+      return db.transaction(() => {
+        const row = opts.allowPanel === true ? mustGetNvcf(id) : ownedNvcf(id, thread);
+        if (row.state === "released" || row.state === "torn-down") return row;
+        if (row.state === "revoking" || row.state === "releasing") return row;
+        db.prepare("UPDATE nvcf_deployments SET state = 'releasing', reason = 'released', revoked_at = COALESCE(revoked_at, ?) WHERE id = ?").run(now(), id);
+        return mustGetNvcf(id);
+      }).immediate();
+    },
+
+    nvcfRevoke(id: string, reason: string): NvcfDeploymentRow {
+      return db.transaction(() => {
+        db.prepare("UPDATE nvcf_deployments SET state = 'revoking', reason = ?, revoked_at = ? WHERE id = ? AND state IN ('pending','active')").run(reason, now(), id);
+        return mustGetNvcf(id);
+      }).immediate();
+    },
+
+    nvcfNoteSeen(id: string, hostId: string, nvcfStatus: string | null, mrState: string | null): void {
+      db.prepare("UPDATE nvcf_deployments SET last_host = ?, last_checked_at = ?, nvcf_status = ?, mr_state = ?, failures = 0, last_error = NULL WHERE id = ? AND state IN ('pending','active')").run(hostId, now(), nvcfStatus, mrState, id);
+    },
+
+    nvcfMarkDownStarted(id: string): boolean {
+      const before = mustGetNvcf(id).down_first_at;
+      db.prepare("UPDATE nvcf_deployments SET down_first_at = COALESCE(down_first_at, ?) WHERE id = ?").run(now(), id);
+      return before === null;
+    },
+
+    nvcfNoteFailure(id: string, detail: string): boolean {
+      return db.transaction(() => {
+        db.prepare("UPDATE nvcf_deployments SET failures = failures + 1, last_error = ?, last_checked_at = ? WHERE id = ?").run(detail, now(), id);
+        return mustGetNvcf(id).failures === FAILURES_BEFORE_FLAG;
+      }).immediate();
+    },
+
+    nvcfNoteReport(id: string, detail: string): void {
+      db.prepare("UPDATE nvcf_deployments SET last_error = ?, last_checked_at = ? WHERE id = ?").run(detail, now(), id);
+    },
+
+    nvcfEnd(id: string, finalStatus: string | null | undefined, finalMrState: string | null | undefined): NvcfDeploymentRow {
+      return db.transaction(() => {
+        const row = mustGetNvcf(id);
+        if (row.state !== "releasing" && row.state !== "revoking") return row;
+        const final: NvcfState = row.state === "releasing" ? "released" : "torn-down";
+        db.prepare("UPDATE nvcf_deployments SET state = ?, ended_at = ?, nvcf_status = ?, mr_state = ?, failures = 0, last_error = NULL WHERE id = ?").run(final, now(), finalStatus ?? null, finalMrState ?? null, id);
+        return mustGetNvcf(id);
+      }).immediate();
     },
 
     heartbeat(hostId: string, ok: boolean, detail: string): void {

@@ -6,7 +6,7 @@
 // steward's digest (server.ts).
 import type { PluginSettingDescriptor } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { CLUSTER, GPU_TYPE, NAMESPACE, THREAD_ID, type GuardRun } from "./contract.ts";
+import { CLUSTER, GPU_TYPE, NAMESPACE, THREAD_ID, type GuardRun, type NvcfRun } from "./contract.ts";
 
 const COUNT = z.number().int().min(0).max(4096);
 
@@ -117,6 +117,13 @@ export const SETTINGS = {
     default: "~/.agents/skills/k8s-clusters/scripts/k8s-guard",
     experimental_schema: z.string().regex(/^(~\/[^\0]*|\/[^\0]*|[A-Za-z0-9._-]+)$/, "Use ~/path, an absolute path, or a command name."),
   },
+  nvcfGuardCommand: {
+    type: "string",
+    label: "wcie-nvcf-guard command",
+    description: "The WCIE/NVCF guard on each enforcement host: ~/path, an absolute path, or a name on PATH. The wcie-nvcf skill deploys it at the default.",
+    default: "~/.agents/skills/wcie-nvcf/scripts/wcie-nvcf-guard",
+    experimental_schema: z.string().regex(/^(~\/[^\0]*|\/[^\0]*|[A-Za-z0-9._-]+)$/, "Use ~/path, an absolute path, or a command name."),
+  },
   bbServerUrl: {
     type: "string",
     label: "bb server URL on the hosts",
@@ -156,6 +163,7 @@ export interface Config {
   multiNode: MultiNodeApproval[];
   hosts: string[];
   run: GuardRun;
+  nvcfRun?: NvcfRun;
   profilesCommand: string;
 }
 
@@ -186,6 +194,7 @@ export function parseConfig(values: Values): Config {
     multiNode: parse(MULTI_NODE, values.multiNodeApprovals, []),
     hosts: parse(HOSTS, values.hosts, []),
     profilesCommand: values.profilesCommand,
+    nvcfRun: { command: values.nvcfGuardCommand, serverUrl: values.bbServerUrl },
     run: {
       command: values.guardCommand,
       serverUrl: values.bbServerUrl,

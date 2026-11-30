@@ -7,13 +7,31 @@ import { homedir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import { z } from "zod";
-import { ATTEMPT_ID, FENCE_REPORT, FENCE_VERDICT, HOST_TIMEOUTS, OUTCOME, PROFILES, hostContract, type GuardRun, type HostTimeouts } from "./lib/contract.ts";
+import {
+  ATTEMPT_ID,
+  FENCE_REPORT,
+  FENCE_VERDICT,
+  HOST_TIMEOUTS,
+  NVCF_INSPECT,
+  OUTCOME,
+  PROFILES,
+  hostContract,
+  type GuardRun,
+  type HostTimeouts,
+  type NvcfInspect,
+} from "./lib/contract.ts";
 import { guardArgv, guardEnv, readFenceProbe, readGuardOutput, readInspect, type GuardMethod, type GuardOutcome, type GuardTarget } from "./lib/guard.ts";
 
 const MAX_OUTPUT = 1024 * 1024;
 
 /** The attempts a claimed-namespace teardown resolved, as the guard prints them; anything malformed is dropped. */
 const RESOLUTIONS = z.array(z.object({ attempt: ATTEMPT_ID, outcome: OUTCOME }).strip()).max(1000);
+const NVCF_DOWN_RESULT = z.object({
+  ok: z.literal(true),
+  complete: z.boolean(),
+  status: z.string().nullable().optional(),
+  mr_state: z.string().nullable().optional(),
+});
 
 function resolutionsIn(stdout: string): Array<{ attempt: string; outcome: "committed" | "failed" | "superseded" }> | undefined {
   try {
@@ -94,6 +112,35 @@ function findExecutable(command: string, path: string | undefined): string | nul
   return null;
 }
 
+
+type NvcfInput = {
+  run: { command: string; serverUrl: string };
+  org: string;
+  team: string;
+  functionId: string | null;
+  versionId: string | null;
+  mrIid: number | null;
+  gitlabProject: string;
+  branch: string | null;
+};
+
+/** The WCIE guard's argv. Every value was checked at the RPC boundary, so none can read as a flag. */
+function nvcfArgv(verb: "inspect" | "down", input: NvcfInput): string[] {
+  const argv = [verb, "--org", input.org, "--team", input.team, "--gitlab-project", input.gitlabProject];
+  if (input.functionId !== null && input.versionId !== null) argv.push("--function-id", input.functionId, "--version-id", input.versionId);
+  if (input.mrIid !== null) argv.push("--mr-iid", String(input.mrIid));
+  if (verb === "down" && input.branch !== null) argv.push("--branch", input.branch);
+  return argv;
+}
+
+/** The WCIE guard inherits the host's environment, but never bb's own credentials or settings. */
+function nvcfEnv(serverUrl: string, base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(base)) if (!key.startsWith("BB_") && value !== undefined) env[key] = value;
+  env.BB_SERVER_URL = serverUrl;
+  return env;
+}
+
 export function createHostEntry(options: { timeoutMs?: Partial<HostTimeouts> } = {}) {
   const timeouts: HostTimeouts = { ...HOST_TIMEOUTS, ...options.timeoutMs };
 
@@ -169,6 +216,31 @@ export function createHostEntry(options: { timeoutMs?: Partial<HostTimeouts> } =
           ...(value.complete === true ? { complete: true } : {}),
           ...(resolutions === undefined ? {} : { resolutions }),
           ...fenceFieldsIn(stdout, true),
+        };
+      },
+      "nvcf-inspect": async (input, context) => {
+        const ran = await run(expandHome(input.run.command), nvcfArgv("inspect", input), nvcfEnv(input.run.serverUrl, process.env), timeouts["nvcf-inspect"], context.signal);
+        if (ran.missing) return { ok: false as const, code: "guard_missing", error: `${input.run.command} is not on PATH` };
+        if (ran.timedOut) return { ok: false as const, code: "guard_timeout", error: `wcie-nvcf-guard inspect ran past ${timeouts["nvcf-inspect"]} ms and was stopped` };
+        const outcome = readGuardOutput(ran.exitCode, ran.stdout, ran.stderr);
+        if (!outcome.ok) return outcome;
+        const parsed = NVCF_INSPECT.safeParse(outcome.value);
+        if (!parsed.success) return { ok: false as const, code: "guard_output", error: `wcie-nvcf-guard inspect gave an unexpected shape: ${parsed.error.message.slice(0, 500)}` };
+        return { ok: true as const, value: parsed.data as NvcfInspect };
+      },
+      "nvcf-down": async (input, context) => {
+        const ran = await run(expandHome(input.run.command), nvcfArgv("down", input), nvcfEnv(input.run.serverUrl, process.env), timeouts["nvcf-down"], context.signal);
+        if (ran.missing) return { ok: false as const, code: "guard_missing", error: `${input.run.command} is not on PATH` };
+        if (ran.timedOut) return { ok: false as const, code: "guard_timeout", error: `wcie-nvcf-guard down ran past ${timeouts["nvcf-down"]} ms and was stopped` };
+        const outcome = readGuardOutput(ran.exitCode, ran.stdout, ran.stderr);
+        if (!outcome.ok) return outcome;
+        const parsed = NVCF_DOWN_RESULT.safeParse(outcome.value);
+        if (!parsed.success) return { ok: false as const, code: "guard_output", error: `wcie-nvcf-guard down gave an unexpected shape: ${parsed.error.message.slice(0, 500)}` };
+        return {
+          ok: true as const,
+          complete: parsed.data.complete,
+          ...(parsed.data.status === undefined ? {} : { status: parsed.data.status }),
+          ...(parsed.data.mr_state === undefined ? {} : { mr_state: parsed.data.mr_state }),
         };
       },
       extend: (input, context) => write("extend", input, context.signal),

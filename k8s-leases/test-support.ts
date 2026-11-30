@@ -288,6 +288,9 @@ export class FakeGuard {
   probeDefault: ProbeAnswer = "fail";
   /** Fields that replace the fence report of a claimed `down` that completes: a wrong seq, a short drain. */
   downReport: Record<string, unknown> = {};
+  /** Fake NVCF function state by `function:version`; behavior is complete, draining, forbidden, or error. */
+  readonly nvcf = new Map<string, { status: string; mrState: string | null; behavior: "complete" | "draining" | "forbidden" | "error" }>();
+  readonly nvcfCalls: Array<{ hostId: string; method: string; input: any }> = [];
   cli: Cli = async () => {
     throw new Error("cli not wired");
   };
@@ -339,6 +342,37 @@ export class FakeGuard {
     if (method === "probe") return { ok: true, detail: "ok" };
     if (method === "profiles") {
       return this.profiles === null ? { ok: false, code: "profiles_missing", error: "no profiles file" } : { ok: true, value: this.profiles };
+    }
+    if (method === "nvcf-inspect" || method === "nvcf-down") {
+      this.nvcfCalls.push({ hostId, method, input: structuredClone(input) });
+      const key = `${input.functionId}:${input.versionId}`;
+      const state = this.nvcf.get(key) ?? { status: "ACTIVE", mrState: input.mrIid === null ? null : "opened", behavior: "complete" as const };
+      if (method === "nvcf-inspect") {
+        return {
+          ok: true,
+          value: {
+            function_id: input.functionId,
+            version_id: input.versionId,
+            name: "qa-fake",
+            status: state.status,
+            deployment_status: state.status,
+            active_instances: state.status === "ACTIVE" ? 1 : 0,
+            mr_iid: input.mrIid,
+            mr_state: state.mrState,
+            mr_draft: state.mrState === "opened",
+          },
+        };
+      }
+      if (state.status === "INACTIVE" || state.status === "NOT_FOUND") {
+        if (state.mrState !== null) state.mrState = "closed";
+        return { ok: true, complete: true, status: state.status, mr_state: state.mrState };
+      }
+      if (state.behavior === "forbidden") return { ok: false, code: "undeploy_forbidden", error: "NGC returned 403" };
+      if (state.behavior === "error") return { ok: false, code: "api_error", error: "NVCF failed" };
+      if (state.behavior === "draining") return { ok: true, complete: false, status: state.status, mr_state: state.mrState };
+      state.status = "INACTIVE";
+      if (state.mrState !== null) state.mrState = "closed";
+      return { ok: true, complete: true, status: state.status, mr_state: state.mrState };
     }
     const ns = this.cluster.get(input.context, input.namespace);
     const record = (outcome: string) =>
@@ -591,6 +625,7 @@ export async function setup(settings: Record<string, string | number> = {}, opti
   const factory = createK8sLeasesPlugin({
     now: clock.now,
     newLeaseId: () => `lse_test${String(++ids).padStart(6, "0")}`,
+    newNvcfId: () => `nvcf_test${String(++ids).padStart(6, "0")}`,
     newToken: () => `tok_${String(++ids).padStart(6, "0")}`,
     // Production ticks only start work; a test tick settles it, bounded so a stalled fake cannot hang the suite.
     tickWaitMs: 2_000,

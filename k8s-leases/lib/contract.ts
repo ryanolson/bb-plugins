@@ -20,6 +20,47 @@ export const ATTEMPT_ID = z.string().regex(/^att_[a-z0-9]{8,64}$/, "not an attem
 export const OUTCOME = z.enum(["committed", "failed", "superseded"]);
 const RESOLUTION = z.object({ attempt: ATTEMPT_ID, outcome: OUTCOME }).strict();
 
+export const NVCF_ID = z.string().regex(/^nvcf_[a-z0-9]{8,32}$/, "not an NVCF deployment id");
+export const UUID = z.string().regex(/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/, "not a UUID");
+export const NVCF_NAME = z.string().regex(/^[A-Za-z0-9._-]{1,128}$/, "not an NVCF name");
+export const NVCF_ORG_TEAM = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, "not an NGC org or team");
+export const GITLAB_PROJECT = z.string().regex(/^[A-Za-z0-9._/%-]{1,200}$/, "not a GitLab project");
+export const GIT_BRANCH = z.string().regex(/^[A-Za-z0-9._/-]{1,200}$/, "not a branch name");
+export const NVCF_STATES = ["pending", "active", "revoking", "releasing", "released", "torn-down"] as const;
+export type NvcfState = (typeof NVCF_STATES)[number];
+export const NVCF_CHARGED: readonly NvcfState[] = ["pending", "active", "revoking", "releasing"];
+export const NVCF_RUN = z.object({ command: z.string().regex(/^(~\/[^\0]*|\/[^\0]*|[A-Za-z0-9._-]+)$/), serverUrl: z.string().url() }).strict();
+export type NvcfRun = z.infer<typeof NVCF_RUN>;
+export const NVCF_TARGET = {
+  run: NVCF_RUN,
+  org: NVCF_ORG_TEAM,
+  team: NVCF_ORG_TEAM,
+  functionId: UUID.nullable(),
+  versionId: UUID.nullable(),
+  mrIid: z.number().int().positive().nullable(),
+  gitlabProject: GITLAB_PROJECT,
+  branch: GIT_BRANCH.nullable(),
+};
+export const NVCF_INSPECT = z.object({
+  function_id: UUID.nullable(),
+  version_id: UUID.nullable(),
+  name: z.string().nullable(),
+  status: z.string().nullable(),
+  deployment_status: z.string().nullable().optional(),
+  active_instances: z.number().int().min(0),
+  mr_iid: z.number().int().positive().nullable(),
+  mr_state: z.string().nullable(),
+  mr_draft: z.boolean().nullable().optional(),
+});
+export type NvcfInspect = z.infer<typeof NVCF_INSPECT>;
+export const NVCF_DOWN_OK = z.object({
+  ok: z.literal(true),
+  complete: z.boolean(),
+  status: z.string().nullable().optional(),
+  mr_state: z.string().nullable().optional(),
+}).strict();
+export type NvcfDownOk = z.infer<typeof NVCF_DOWN_OK>;
+
 /** How the host entry runs `k8s-guard`, from the plugin's settings. */
 export const GUARD_RUN = z
   .object({
@@ -182,6 +223,15 @@ export const hostContract = defineRpcContract({
     output: z.union([z.object({ ok: z.literal(true), value: FENCE_PROBE }).strict(), FAILURE]),
     experimental_retryable: true,
   },
+  "nvcf-inspect": {
+    input: z.object(NVCF_TARGET).strict(),
+    output: z.union([z.object({ ok: z.literal(true), value: NVCF_INSPECT }).strict(), FAILURE]),
+    experimental_retryable: true,
+  },
+  "nvcf-down": {
+    input: z.object(NVCF_TARGET).strict(),
+    output: z.union([NVCF_DOWN_OK, FAILURE]),
+  },
   extend: {
     input: z.object(LEASE_TARGET).strict(),
     output: z.union([z.object({ ok: z.literal(true) }).strict(), FAILURE]),
@@ -192,7 +242,7 @@ export type HostMethod = keyof typeof hostContract;
 export type HostTimeouts = Record<HostMethod, number>;
 /** How long each guard run may take on the host. `down` runs the runbook's teardown section, then deletes. */
 /** `down` covers a claimed teardown's 120 s drain, its probes and its deletes. */
-export const HOST_TIMEOUTS: HostTimeouts = { profiles: 20_000, probe: 20_000, inspect: 60_000, expire: 120_000, extend: 60_000, down: 600_000, "probe-fence": 30_000 };
+export const HOST_TIMEOUTS: HostTimeouts = { profiles: 20_000, probe: 20_000, inspect: 60_000, expire: 120_000, extend: 60_000, down: 600_000, "probe-fence": 30_000, "nvcf-inspect": 30_000, "nvcf-down": 120_000 };
 /** The server waits this much longer than the host, so the host's own timeout reports first. */
 export const HOST_CALL_MARGIN_MS = 15_000;
 export type WriteMethod = "expire" | "down" | "extend";
@@ -223,6 +273,33 @@ const LEASE_VIEW = z.object({
 });
 export type LeaseView = z.infer<typeof LEASE_VIEW>;
 
+const NVCF_DEPLOYMENT_VIEW = z.object({
+  id: z.string(),
+  thread: z.string(),
+  cluster: z.string(),
+  org: z.string(),
+  team: z.string(),
+  name: z.string(),
+  functionId: z.string().nullable(),
+  versionId: z.string().nullable(),
+  mrIid: z.number().nullable(),
+  mrUrl: z.string().nullable(),
+  branch: z.string().nullable(),
+  gpuType: z.string(),
+  gpus: z.number(),
+  state: z.enum(NVCF_STATES),
+  reason: z.string().nullable(),
+  nvcfStatus: z.string().nullable(),
+  mrState: z.string().nullable(),
+  createdAt: z.number(),
+  expiresAt: z.number(),
+  renewals: z.number(),
+  extensions: z.array(z.object({ at: z.number(), minutes: z.number(), source: z.string() })),
+  lastError: z.string().nullable(),
+  extendBlocked: z.string().nullable(),
+});
+export type NvcfDeploymentView = z.infer<typeof NVCF_DEPLOYMENT_VIEW>;
+
 const FLAG_VIEW = z.object({ id: z.number(), leaseId: z.string().nullable(), at: z.number(), kind: z.string(), detail: z.string() });
 export type FlagView = z.infer<typeof FLAG_VIEW>;
 
@@ -232,6 +309,7 @@ export const rpcContract = defineRpcContract({
     output: z.object({
       now: z.number(),
       leases: z.array(LEASE_VIEW),
+      nvcfDeployments: z.array(NVCF_DEPLOYMENT_VIEW),
       flags: z.array(FLAG_VIEW),
       hosts: z.array(z.object({ hostId: z.string(), at: z.number().nullable(), ok: z.boolean(), detail: z.string() })),
       capacity: z.array(z.object({ gpuType: z.string(), limit: z.number(), used: z.number() })),
@@ -241,6 +319,14 @@ export const rpcContract = defineRpcContract({
   extend: {
     input: z.object({ leaseId: LEASE_ID, minutes: z.number().positive().finite() }).strict(),
     output: z.object({ expiresAt: z.number(), synced: z.boolean() }),
+  },
+  extendNvcf: {
+    input: z.object({ deploymentId: NVCF_ID, minutes: z.number().positive().finite() }).strict(),
+    output: z.object({ expiresAt: z.number() }),
+  },
+  releaseNvcf: {
+    input: z.object({ deploymentId: NVCF_ID }).strict(),
+    output: z.object({ state: z.enum(NVCF_STATES) }),
   },
 });
 export type Snapshot = z.infer<(typeof rpcContract)["snapshot"]["output"]>;

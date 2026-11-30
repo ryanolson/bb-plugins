@@ -16,30 +16,39 @@ import {
   OUTCOME,
   REQUEST_ID,
   GPU_TYPE,
+  GIT_BRANCH,
+  GITLAB_PROJECT,
   HOST_CALL_MARGIN_MS,
   HOST_TIMEOUTS,
   LEASE_ID,
   NAMESPACE,
+  NVCF_ID,
+  NVCF_NAME,
+  NVCF_ORG_TEAM,
   THREAD_ID,
   PROFILES,
   UID,
+  UUID,
   allocationOf,
   hostContract,
   rpcContract,
+  type HostMethod,
   type FenceProbe,
   type GuardFailure,
   type Inspect,
   type LeaseView,
+  type NvcfDeploymentView,
   type Profiles,
   type Snapshot,
 } from "./lib/contract.ts";
 import { NO_CAUSE, createEnforcer, probeWords, within, type GuardMethod, type ThreadFate } from "./lib/enforcer.ts";
 import { createHosts } from "./lib/hosts.ts";
+import { createNvcfEnforcer } from "./lib/nvcf-enforcer.ts";
 import { own } from "./lib/own.ts";
 import { checkAsk } from "./lib/policy.ts";
 import { Refusal } from "./lib/refusal.ts";
 import { SETTINGS, parseConfig, type Config } from "./lib/settings.ts";
-import { MIGRATIONS, createStore, type LeaseRow } from "./lib/store.ts";
+import { MIGRATIONS, createStore, type LeaseRow, type NvcfDeploymentRow } from "./lib/store.ts";
 
 /** `acquire` refuses unless some host sent a heartbeat this recently. */
 export const HEARTBEAT_WINDOW_MS = 10 * 60_000;
@@ -63,6 +72,7 @@ const STUCK_MS = 15 * 60_000;
 export interface K8sLeasesOptions {
   now?: () => number;
   newLeaseId?: () => string;
+  newNvcfId?: () => string;
   newToken?: () => string;
   tickWaitMs?: number;
   /**
@@ -138,6 +148,55 @@ function extendBlocked(row: LeaseRow): string | null {
   return `Ended (${row.state}): ${why}.`;
 }
 
+function nvcfShowJson(row: NvcfDeploymentRow) {
+  return {
+    deployment_id: row.id,
+    state: row.state,
+    cluster: row.cluster,
+    org: row.org,
+    team: row.team,
+    name: row.name,
+    function_id: row.function_id,
+    version_id: row.version_id,
+    mr_iid: row.mr_iid,
+    mr_url: row.mr_url,
+    gitlab_project: row.gitlab_project,
+    branch: row.branch,
+    thread: row.thread_id,
+    gpu_type: row.gpu_type,
+    gpus: row.gpus,
+    expires_at: iso(row.expires_at),
+    renewals: row.renewals,
+    reason: row.reason,
+    nvcf_status: row.nvcf_status,
+    mr_state: row.mr_state,
+    last_error: row.last_error,
+  };
+}
+
+function nvcfExtendBlocked(row: NvcfDeploymentRow): string | null {
+  if (row.state === "pending" || row.state === "active") return null;
+  if (row.state === "revoking") return `Revoking: ${row.reason ?? "teardown started"}.`;
+  if (row.state === "releasing") return `Releasing: ${row.reason ?? "released"}.`;
+  return `Ended (${row.state}).`;
+}
+
+function nvcfTable(rows: NvcfDeploymentRow[], nowMs: number): string {
+  if (rows.length === 0) return "No NVCF deployments.\n";
+  const lines = rows.map((r) => [
+    r.id,
+    r.state,
+    r.cluster,
+    r.name,
+    `${r.gpus} ${r.gpu_type}`,
+    r.thread_id,
+    r.state === "pending" || r.state === "active" ? `${Math.max(0, Math.round((r.expires_at - nowMs) / 60_000))} min left` : "",
+  ]);
+  const head = ["DEPLOYMENT", "STATE", "CLUSTER", "NAME", "GPUS", "THREAD", "TIME"];
+  const widths = head.map((h, i) => Math.max(h.length, ...lines.map((l) => l[i]!.length)));
+  return [head, ...lines].map((l) => l.map((cell, i) => cell.padEnd(widths[i]!)).join("  ").trimEnd()).join("\n") + "\n";
+}
+
 /** Run a command and print its JSON; a refusal exits 1 with `{"error", "code"}` on stdout, as the contract asks. */
 async function json(work: () => Promise<unknown> | unknown): Promise<PluginCliResult> {
   try {
@@ -170,6 +229,7 @@ function table(rows: LeaseRow[], now: number): string {
 export function createK8sLeasesPlugin(options: K8sLeasesOptions = {}) {
   const now = options.now ?? Date.now;
   const newLeaseId = options.newLeaseId ?? (() => `lse_${randomBytes(8).toString("hex")}`);
+  const newNvcfId = options.newNvcfId ?? (() => `nvcf_${randomBytes(8).toString("hex")}`);
   const newToken = options.newToken ?? (() => `tok_${randomUUID()}`);
   const tickWaitMs = options.tickWaitMs ?? TICK_WAIT_MS;
   const fenceGate = options.fenceGate ?? fenceAllows;
@@ -233,7 +293,7 @@ export function createK8sLeasesPlugin(options: K8sLeasesOptions = {}) {
         .map((row) => row.host_id);
     }
 
-    const hosts = createHosts<GuardMethod>({
+    const hosts = createHosts<HostMethod>({
       call: (hostId, method, input) =>
         host.call(method, input as never, { hostId, timeoutMs: HOST_TIMEOUTS[method] + HOST_CALL_MARGIN_MS, signal: life.signal }) as Promise<{
           ok: boolean;
@@ -254,6 +314,20 @@ export function createK8sLeasesPlugin(options: K8sLeasesOptions = {}) {
       // A retired fence's proof goes to every teardown run once a person recorded it.
       const proof = lease.fence_retired_proof ?? null;
       return method === "down" && proof !== null ? { ...leased, fenceRetired: proof } : leased;
+    }
+
+    /** The host entry's input for a WCIE/NVCF guard call. */
+    function nvcfTarget(row: NvcfDeploymentRow, cfg: Config) {
+      return {
+        run: cfg.nvcfRun ?? { command: "~/.agents/skills/wcie-nvcf/scripts/wcie-nvcf-guard", serverUrl: cfg.run.serverUrl },
+        org: row.org,
+        team: row.team,
+        functionId: row.function_id,
+        versionId: row.version_id,
+        mrIid: row.mr_iid,
+        gitlabProject: row.gitlab_project,
+        branch: row.branch,
+      };
     }
 
     /**
@@ -328,6 +402,21 @@ export function createK8sLeasesPlugin(options: K8sLeasesOptions = {}) {
       stuckMs: STUCK_MS,
     });
 
+    const nvcfEnforcer = createNvcfEnforcer({
+      store,
+      now,
+      hosts,
+      target: nvcfTarget,
+      threadFate,
+      log: (text) => {
+        if (!disposed) bb.log.warn(text);
+      },
+      changed: publish,
+      disposed: () => disposed,
+      threadCheckMs: THREAD_CHECK_MS,
+      stuckMs: STUCK_MS,
+    });
+
     /** Probes in flight, by host, so a hung host is not probed twice at once. */
     const probing = new Set<string>();
 
@@ -354,8 +443,10 @@ export function createK8sLeasesPlugin(options: K8sLeasesOptions = {}) {
       // The settings as last read: reading them again must not stand before the dispatch.
       const cfg = latest ?? (await current());
       store.sweepExpired(cfg.graceMs);
+      store.nvcfSweepExpired();
       const work = [
         ...store.live().map((row) => enforcer.dispatch(row.id, cfg)),
+        ...store.nvcfLive().map((row) => nvcfEnforcer.dispatch(row.id, cfg)),
         ...cfg.hosts.filter((hostId) => !probing.has(hostId)).map((hostId) => probe(hostId, cfg)),
         refreshProfiles(cfg),
         current(),
@@ -738,6 +829,129 @@ export function createK8sLeasesPlugin(options: K8sLeasesOptions = {}) {
               return { exitCode: 0, stdout: `${JSON.stringify(rows.map(showJson))}\n` };
             },
           }),
+          "nvcf register": cliCommand({
+            summary: "Register a WCIE/NVCF QA deployment and charge its GPUs before launch_nvcf_test runs",
+            options: {
+              cluster: { type: "string", required: true, description: "The NVCF cluster name" },
+              org: { type: "string", description: "NGC org", default: "1029856856099100" },
+              team: { type: "string", description: "NGC team", default: "wcie-dev" },
+              name: { type: "string", required: true, description: "The QA deployment name" },
+              "gpu-type": { type: "string", description: "GPU type", default: "gb300" },
+              gpus: { type: "integer", min: 1, max: 64, description: "GPUs to charge", default: 1 },
+              hours: { type: "string", required: true, description: "Hours, at most the plugin's limit" },
+              "function-id": { type: "string", description: "NVCF function UUID, with --version-id" },
+              "version-id": { type: "string", description: "NVCF function version UUID, with --function-id" },
+              "mr-iid": { type: "integer", min: 1, max: 1000000, description: "Draft merge request IID" },
+              "mr-url": { type: "string", description: "Draft merge request URL" },
+              "gitlab-project": { type: "string", description: "GitLab project id or path", default: "593813" },
+              branch: { type: "string", description: "The QA branch" },
+              ...jsonFlag,
+            },
+            run: (input, ctx) =>
+              json(async () => {
+                if (ctx.threadId === undefined) throw new Refusal("not_from_thread", "nvcf register is run by the owning bb thread.");
+                const thread = parsed(THREAD_ID, ctx.threadId, "calling thread");
+                if ((await threadFate(thread)) !== "live") throw new Refusal("thread_not_live", `bb does not report ${thread} as a live thread.`);
+                const functionId = input.options["function-id"] === undefined ? null : parsed(UUID, input.options["function-id"], "--function-id");
+                const versionId = input.options["version-id"] === undefined ? null : parsed(UUID, input.options["version-id"], "--version-id");
+                if ((functionId === null) !== (versionId === null)) throw new Refusal("invalid_argument", "--function-id and --version-id must be given together.");
+                if ((functionId === null || versionId === null) && input.options["mr-iid"] === undefined) {
+                  throw new Refusal("invalid_argument", "Give --function-id and --version-id, or --mr-iid, so teardown has a cleanup target.");
+                }
+                const req = {
+                  id: newNvcfId(),
+                  thread,
+                  cluster: parsed(CLUSTER, input.options.cluster, "--cluster"),
+                  org: parsed(NVCF_ORG_TEAM, input.options.org, "--org"),
+                  team: parsed(NVCF_ORG_TEAM, input.options.team, "--team"),
+                  name: parsed(NVCF_NAME, input.options.name, "--name"),
+                  gpuType: parsed(GPU_TYPE, input.options["gpu-type"], "--gpu-type"),
+                  gpus: parsed(z.number().int().min(1).max(64), input.options.gpus, "--gpus"),
+                  hours: parsed(z.coerce.number().positive().finite(), input.options.hours, "--hours"),
+                  functionId,
+                  versionId,
+                  mrIid: input.options["mr-iid"] === undefined ? null : parsed(z.number().int().positive(), input.options["mr-iid"], "--mr-iid"),
+                  mrUrl: input.options["mr-url"] === undefined ? null : parsed(z.string().url().max(2048), input.options["mr-url"], "--mr-url"),
+                  gitlabProject: parsed(GITLAB_PROJECT, input.options["gitlab-project"], "--gitlab-project"),
+                  branch: input.options.branch === undefined ? null : parsed(GIT_BRANCH, input.options.branch, "--branch"),
+                };
+                const row = await withSettings((cfg) => store.nvcfRegister(req, cfg, HEARTBEAT_WINDOW_MS));
+                publish();
+                return { deployment_id: row.id, state: row.state, expires_at: iso(row.expires_at) };
+              }),
+          }),
+          "nvcf bind": cliCommand({
+            summary: "Bind the function and version UUIDs after launch_nvcf_test creates them",
+            positionals: [{ name: "deployment_id", description: "The NVCF deployment, nvcf_...", required: true }],
+            options: {
+              "function-id": { type: "string", required: true, description: "NVCF function UUID" },
+              "version-id": { type: "string", required: true, description: "NVCF function version UUID" },
+              "mr-iid": { type: "integer", min: 1, max: 1000000, description: "Draft merge request IID" },
+              "mr-url": { type: "string", description: "Draft merge request URL" },
+              branch: { type: "string", description: "The QA branch" },
+              ...jsonFlag,
+            },
+            run: (input, ctx) =>
+              json(() => {
+                const id = parsed(NVCF_ID, input.positionals.deployment_id, "deployment_id");
+                const row = store.nvcfBind(id, ctx.threadId, {
+                  functionId: parsed(UUID, input.options["function-id"], "--function-id"),
+                  versionId: parsed(UUID, input.options["version-id"], "--version-id"),
+                  ...(input.options["mr-iid"] === undefined ? {} : { mrIid: parsed(z.number().int().positive(), input.options["mr-iid"], "--mr-iid") }),
+                  ...(input.options["mr-url"] === undefined ? {} : { mrUrl: parsed(z.string().url().max(2048), input.options["mr-url"], "--mr-url") }),
+                  ...(input.options.branch === undefined ? {} : { branch: parsed(GIT_BRANCH, input.options.branch, "--branch") }),
+                });
+                publish();
+                return { deployment_id: row.id, state: row.state, function_id: row.function_id, version_id: row.version_id, mr_iid: row.mr_iid };
+              }),
+          }),
+          "nvcf show": cliCommand({
+            summary: "Show one WCIE/NVCF deployment",
+            positionals: [{ name: "deployment_id", description: "The NVCF deployment, nvcf_...", required: true }],
+            options: jsonFlag,
+            run: (input) =>
+              json(() => {
+                const row = store.nvcfGet(parsed(NVCF_ID, input.positionals.deployment_id, "deployment_id"));
+                return { ...nvcfShowJson(row), extensions: store.nvcfExtensions(row.id) };
+              }),
+          }),
+          "nvcf list": cliCommand({
+            summary: "List live WCIE/NVCF deployments, or every one with --all",
+            options: { all: { type: "boolean", description: "Include released and torn-down deployments" }, json: { type: "boolean", description: "Print JSON" } },
+            run: async (input) => {
+              const rows = input.options.all ? store.nvcfAll() : store.nvcfLive();
+              if (!input.options.json) return { exitCode: 0, stdout: nvcfTable(rows, now()) };
+              return { exitCode: 0, stdout: `${JSON.stringify(rows.map(nvcfShowJson))}\n` };
+            },
+          }),
+          "nvcf renew": cliCommand({
+            summary: "Renew once, by the deployment's hours, never past the hour limit",
+            positionals: [{ name: "deployment_id", description: "The NVCF deployment, nvcf_...", required: true }],
+            options: jsonFlag,
+            run: (input, ctx) =>
+              json(async () => {
+                const id = parsed(NVCF_ID, input.positionals.deployment_id, "deployment_id");
+                const row = await withSettings((cfg) => store.nvcfRenew(id, ctx.threadId, cfg));
+                publish();
+                return { expires_at: iso(row.expires_at) };
+              }),
+          }),
+          "nvcf release": cliCommand({
+            summary: "Return the deployment; its function is undeployed and its draft MR cleaned up at once",
+            positionals: [{ name: "deployment_id", description: "The NVCF deployment, nvcf_...", required: true }],
+            options: jsonFlag,
+            run: (input, ctx) =>
+              json(async () => {
+                const id = parsed(NVCF_ID, input.positionals.deployment_id, "deployment_id");
+                const cfg = await config();
+                const row = store.nvcfRelease(id, ctx.threadId);
+                publish();
+                if (row.state === "releasing" || row.state === "revoking") await within(nvcfEnforcer.dispatch(id, cfg), RELEASE_WAIT_MS);
+                publish();
+                const done = store.nvcfGet(id);
+                return { state: done.state, nvcf_status: done.nvcf_status, mr_state: done.mr_state };
+              }),
+          }),
           flags: cliCommand({
             summary: "Open flags for the steward's digest: over-allocations, failing teardowns, extensions, settings changes",
             options: { json: { type: "boolean", description: "Print JSON" } },
@@ -782,9 +996,37 @@ export function createK8sLeasesPlugin(options: K8sLeasesOptions = {}) {
       };
     }
 
+    function nvcfView(row: NvcfDeploymentRow): NvcfDeploymentView {
+      return {
+        id: row.id,
+        thread: row.thread_id,
+        cluster: row.cluster,
+        org: row.org,
+        team: row.team,
+        name: row.name,
+        functionId: row.function_id,
+        versionId: row.version_id,
+        mrIid: row.mr_iid,
+        mrUrl: row.mr_url,
+        branch: row.branch,
+        gpuType: row.gpu_type,
+        gpus: row.gpus,
+        state: row.state,
+        reason: row.reason,
+        nvcfStatus: row.nvcf_status,
+        mrState: row.mr_state,
+        createdAt: row.created_at,
+        expiresAt: row.expires_at,
+        renewals: row.renewals,
+        extensions: store.nvcfExtensions(row.id).map((e) => ({ at: e.at, minutes: e.minutes, source: e.source })),
+        lastError: row.last_error,
+        extendBlocked: nvcfExtendBlocked(row),
+      };
+    }
+
     function refusal(error: unknown): never {
       if (error instanceof Refusal) {
-        const code = error.code === "lease_not_found" ? "not_found" : error.code === "extension_too_long" ? "invalid" : "conflict";
+        const code = error.code === "lease_not_found" || error.code === "nvcf_not_found" ? "not_found" : error.code === "extension_too_long" ? "invalid" : "conflict";
         throw new experimental_PluginRpcRefusal({ code, message: error.message });
       }
       throw error;
@@ -800,6 +1042,7 @@ export function createK8sLeasesPlugin(options: K8sLeasesOptions = {}) {
         return {
           now: now(),
           leases: store.all().map(view),
+          nvcfDeployments: store.nvcfAll().map(nvcfView),
           flags: store.flags().map((f) => ({ id: f.id, leaseId: f.lease_id, at: f.at, kind: f.kind, detail: f.detail })),
           hosts: cfg.hosts.map((hostId) => {
             const beat = beats.get(hostId);
@@ -822,16 +1065,41 @@ export function createK8sLeasesPlugin(options: K8sLeasesOptions = {}) {
         publish();
         return { expiresAt: row.expires_at, synced };
       },
+      async extendNvcf({ deploymentId, minutes }) {
+        try {
+          const row = await withSettings((fresh) => store.nvcfExtend(deploymentId, minutes, fresh));
+          publish();
+          return { expiresAt: row.expires_at };
+        } catch (error) {
+          refusal(error);
+        }
+      },
+      async releaseNvcf({ deploymentId }) {
+        let row: NvcfDeploymentRow;
+        let cfg: Config;
+        try {
+          cfg = await config();
+          row = store.nvcfRelease(deploymentId, undefined, { allowPanel: true });
+        } catch (error) {
+          refusal(error);
+        }
+        publish();
+        if (row.state === "releasing" || row.state === "revoking") await within(nvcfEnforcer.dispatch(deploymentId, cfg), RELEASE_WAIT_MS);
+        publish();
+        return { state: store.nvcfGet(deploymentId).state };
+      },
     });
 
     bb.background.schedule("reconcile", "* * * * *", tick);
 
     bb.events.on("thread.archived", async ({ thread }) => {
       await enforcer.threadGone(thread.id, "archived", await current());
+      await nvcfEnforcer.threadGone(thread.id, "archived", await current());
       publish();
     });
     bb.events.on("thread.deleted", async ({ thread }) => {
       await enforcer.threadGone(thread.id, "deleted", await current());
+      await nvcfEnforcer.threadGone(thread.id, "deleted", await current());
       publish();
     });
 

@@ -32,6 +32,9 @@ export const REFUSALS: ReadonlySet<string> = new Set([
   // match the cluster (still labelled, or the canary still refused): the cluster's state again.
   "fence_mismatch",
   "fence_not_retired",
+  "not_qa_function",
+  "undeploy_forbidden",
+  "mr_not_draft",
 ]);
 
 /** No host could be reached, or none gave an answer. */

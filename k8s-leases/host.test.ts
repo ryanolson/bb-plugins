@@ -306,3 +306,60 @@ test("the guard's probe-gap failure reaches the plugin with its cause; without t
   assert.equal(old.probe, undefined, "a record missing canary_text and mode_text is not a probe");
   await harness.experimental_dispose();
 });
+
+const NVCF_RUN = { command: "wcie-nvcf-guard", serverUrl: "http://127.0.0.1:38900" };
+const NVCF_FN = "11111111-2222-4333-8444-555555555555";
+const NVCF_VER = "66666666-7777-4888-8999-000000000000";
+const nvcfTarget = {
+  run: NVCF_RUN,
+  org: "1029856856099100",
+  team: "wcie-dev",
+  functionId: NVCF_FN,
+  versionId: NVCF_VER,
+  mrIid: 1037,
+  gitlabProject: "593813",
+  branch: "qa/test",
+};
+
+test("nvcf-inspect and nvcf-down build exact argv, parse output, and preserve refusals", async () => {
+  script(
+    "wcie-nvcf-guard",
+    `
+if (process.argv[2] === "inspect") {
+  if (mode === "nvcf_bad") process.stdout.write(JSON.stringify({ function_id: null }));
+  else process.stdout.write(JSON.stringify({ function_id: ${JSON.stringify(NVCF_FN)}, version_id: ${JSON.stringify(NVCF_VER)}, name: "qa-test", status: "ACTIVE", active_instances: 1, mr_iid: 1037, mr_state: "opened", mr_draft: true, extra: 1 }));
+} else if (mode === "nvcf_forbidden") {
+  process.stdout.write(JSON.stringify({ error: "NGC returned 403", code: "undeploy_forbidden" })); process.exit(1);
+} else {
+  process.stdout.write(JSON.stringify({ ok: true, complete: false, function_id: ${JSON.stringify(NVCF_FN)}, version_id: ${JSON.stringify(NVCF_VER)}, status: "ACTIVE", mr_iid: 1037, mr_state: "opened" }));
+}
+`,
+  );
+  const harness = experimental_createHostEntryHarness(createHostEntry());
+  const inspected = await harness.experimental_call("nvcf-inspect", nvcfTarget);
+  assert.deepEqual(inspected, {
+    ok: true,
+    value: { function_id: NVCF_FN, version_id: NVCF_VER, name: "qa-test", status: "ACTIVE", active_instances: 1, mr_iid: 1037, mr_state: "opened", mr_draft: true },
+  });
+  const down = await harness.experimental_call("nvcf-down", nvcfTarget);
+  assert.deepEqual(down, { ok: true, complete: false, status: "ACTIVE", mr_state: "opened" });
+  assert.deepEqual(calls().map((c) => c.argv), [
+    ["inspect", "--org", "1029856856099100", "--team", "wcie-dev", "--gitlab-project", "593813", "--function-id", NVCF_FN, "--version-id", NVCF_VER, "--mr-iid", "1037"],
+    ["down", "--org", "1029856856099100", "--team", "wcie-dev", "--gitlab-project", "593813", "--function-id", NVCF_FN, "--version-id", NVCF_VER, "--mr-iid", "1037", "--branch", "qa/test"],
+  ]);
+  assert.deepEqual(calls().map((c) => c.server), [NVCF_RUN.serverUrl, NVCF_RUN.serverUrl]);
+  process.env.FAKE_MODE = "nvcf_forbidden";
+  assert.deepEqual(await harness.experimental_call("nvcf-down", nvcfTarget), { ok: false, code: "undeploy_forbidden", error: "NGC returned 403" });
+  process.env.FAKE_MODE = "nvcf_bad";
+  const bad = (await harness.experimental_call("nvcf-inspect", nvcfTarget)) as { ok: boolean; code: string };
+  assert.deepEqual([bad.ok, bad.code], [false, "guard_output"]);
+  await harness.experimental_dispose();
+});
+
+test("nvcf probe absence does not change probe, and invalid target shapes are refused before spawn", async () => {
+  const harness = experimental_createHostEntryHarness(createHostEntry());
+  assert.deepEqual(await harness.experimental_call("probe", { run: RUN }), { ok: true, detail: "ok" });
+  await assert.rejects(harness.experimental_call("nvcf-inspect", { ...nvcfTarget, org: "bad org" }));
+  await assert.rejects(harness.experimental_call("nvcf-down", { ...nvcfTarget, functionId: "not-a-uuid" }));
+  await harness.experimental_dispose();
+});

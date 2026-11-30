@@ -4,8 +4,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { definePluginApp, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
-import type { LeaseView, Snapshot, rpcContract } from "./lib/contract.ts";
-import { CHANNEL, QUICK_EXTENDS, customMinutes, sortLeases, timeLeft, type Unit } from "./lib/panel.ts";
+import type { LeaseView, NvcfDeploymentView, Snapshot, rpcContract } from "./lib/contract.ts";
+import { CHANNEL, QUICK_EXTENDS, customMinutes, nvcfTimeLeft, sortLeases, sortNvcfDeployments, timeLeft, type Unit } from "./lib/panel.ts";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
@@ -108,7 +108,52 @@ function Extend({ lease, maxHours, onDone }: { lease: LeaseView; maxHours: numbe
   );
 }
 
+function NvcfControls({ deployment, onDone }: { deployment: NvcfDeploymentView; onDone: () => void }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [busy, setBusy] = useState(false);
+  if (deployment.extendBlocked !== null) return <span className="text-xs text-muted-foreground">{deployment.extendBlocked}</span>;
+
+  async function act(work: () => Promise<unknown>, success: string) {
+    setBusy(true);
+    try {
+      await work();
+      toast.success(success);
+    } catch (cause) {
+      toast.error(errorText(cause));
+    } finally {
+      setBusy(false);
+      onDone();
+    }
+  }
+
+  return (
+    <div className="flex flex-wrap items-center gap-1">
+      {QUICK_EXTENDS.map((choice) => (
+        <Button
+          key={choice.minutes}
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          onClick={() => void act(() => rpc.call("extendNvcf", { deploymentId: deployment.id, minutes: choice.minutes }), `Extended by ${choice.label}.`)}
+        >
+          {choice.label}
+        </Button>
+      ))}
+      <Button size="sm" variant="destructive" disabled={busy} onClick={() => void act(() => rpc.call("releaseNvcf", { deploymentId: deployment.id }), "Release started.")}>Release</Button>
+    </div>
+  );
+}
+
 const STATE_STYLE: Record<LeaseView["state"], string> = {
+  active: "text-foreground",
+  revoking: "text-destructive",
+  releasing: "text-muted-foreground",
+  released: "text-muted-foreground",
+  "torn-down": "text-muted-foreground",
+};
+
+const NVCF_STATE_STYLE: Record<NvcfDeploymentView["state"], string> = {
+  pending: "text-muted-foreground",
   active: "text-foreground",
   revoking: "text-destructive",
   releasing: "text-muted-foreground",
@@ -121,6 +166,7 @@ function LeasesPage() {
   const navigate = useBbNavigate();
   if (snapshot === null) return <div className="p-6 text-sm text-muted-foreground">{loadError ?? "Loading leases..."}</div>;
   const leases = sortLeases(snapshot.leases);
+  const nvcfDeployments = sortNvcfDeployments(snapshot.nvcfDeployments);
   return (
     <div className="flex h-full flex-col gap-6 overflow-auto p-6">
       <header className="flex flex-col gap-1">
@@ -196,6 +242,52 @@ function LeasesPage() {
           )}
         </tbody>
       </table>
+
+      <section className="flex flex-col gap-2">
+        <h2 className="text-sm font-semibold">WCIE / NVCF deployments</h2>
+        <table className="w-full border-collapse text-sm">
+          <thead className="text-left text-xs text-muted-foreground">
+            <tr>
+              <th className="py-1 pr-3 font-medium">Thread</th>
+              <th className="py-1 pr-3 font-medium">Cluster</th>
+              <th className="py-1 pr-3 font-medium">Name</th>
+              <th className="py-1 pr-3 font-medium">GPUs</th>
+              <th className="py-1 pr-3 font-medium">State</th>
+              <th className="py-1 pr-3 font-medium">Time</th>
+              <th className="py-1 font-medium" />
+            </tr>
+          </thead>
+          <tbody>
+            {nvcfDeployments.length === 0 ? (
+              <tr><td colSpan={7} className="py-4 text-muted-foreground">No NVCF deployments.</td></tr>
+            ) : (
+              nvcfDeployments.map((deployment) => (
+                <tr key={deployment.id} className="border-t border-border align-top">
+                  <td className="py-2 pr-3">
+                    <button type="button" className="font-mono text-xs underline-offset-4 hover:underline" onClick={() => navigate.toThread(deployment.thread)}>{deployment.thread}</button>
+                  </td>
+                  <td className="py-2 pr-3 font-mono text-xs">{deployment.cluster}</td>
+                  <td className="py-2 pr-3 font-mono text-xs" title={`${deployment.functionId ?? "no function"}:${deployment.versionId ?? "no version"}`}>
+                    {deployment.name}
+                    {deployment.mrUrl === null ? null : <a className="ml-2 text-xs underline" href={deployment.mrUrl} target="_blank" rel="noreferrer">MR {deployment.mrIid}</a>}
+                  </td>
+                  <td className="py-2 pr-3">{deployment.gpus} {deployment.gpuType}</td>
+                  <td className={cn("py-2 pr-3", NVCF_STATE_STYLE[deployment.state])}>
+                    {deployment.state}
+                    <div className="text-xs text-muted-foreground">{[deployment.nvcfStatus, deployment.mrState === null ? null : `MR ${deployment.mrState}`].filter(Boolean).join(" · ")}</div>
+                    {deployment.lastError === null ? null : <div className="max-w-xs text-xs text-destructive" title={deployment.lastError}>{deployment.lastError}</div>}
+                  </td>
+                  <td className="py-2 pr-3 whitespace-nowrap">
+                    {nvcfTimeLeft(deployment, snapshot.now)}
+                    {deployment.extensions.length === 0 ? null : <div className="text-xs text-muted-foreground">{deployment.extensions.map((e) => `+${Math.round(e.minutes)} min (${e.source})`).join(", ")}</div>}
+                  </td>
+                  <td className="py-2"><NvcfControls deployment={deployment} onDone={load} /></td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </section>
 
       {snapshot.flags.length === 0 ? null : (
         <section className="flex flex-col gap-1">
