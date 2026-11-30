@@ -8,6 +8,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const hostEntry = new URL(process.env.DOTFILES_TEST_HOST_ENTRY ?? "./host.ts", import.meta.url).href;
+const runId = "b05515b2-7324-4e90-8af0-1a1ec78fcd29";
 const baseline = " R run_after_agent-plugins.sh\n";
 
 function fixture(t: TestContext) {
@@ -48,6 +49,10 @@ function fixture(t: TestContext) {
   writeFileSync(join(root, "chezmoi"), `#!/bin/sh
 case "$*" in
   'source-path') printf '%s\\n' "$HOME/source" ;;
+  'status --no-tty --path-style absolute')
+    printf 'status\\n' >> "$HOME/status-calls"
+    while test -e "$HOME/wait-to-check"; do sleep 0.05; done
+    cat "$HOME/status" ;;
   'status --no-tty') cat "$HOME/status" ;;
   'apply --no-tty')
     printf '%s\\n' "$*" >> "$HOME/apply-argv"
@@ -58,21 +63,30 @@ case "$*" in
   *) exit 99 ;;
 esac
 `, { mode: 0o700 });
+  writeFileSync(join(root, "systemd-run"), `#!/bin/sh
+printf '%s\\n' "$@" > "$HOME/scope-argv"
+if test -e "$HOME/use-real-scope"; then exec /usr/bin/systemd-run "$@"; fi
+if ! test -e "$HOME/use-scope"; then exit 1; fi
+while test "$1" != --; do shift; done
+shift
+exec "$@"
+`, { mode: 0o700 });
   const state = join(root, ".local/state/bb-dotfiles");
+  const activePath = join(state, "active.json");
   const resultPath = join(state, "result.json");
   const mark = (name: string, contents = "") => writeFileSync(join(root, name), contents);
   const unmark = (name: string) => rmSync(join(root, name));
-  return { env, root, source, git, commit, initial, advance, mark, unmark, resultPath };
+  return { env, root, source, git, commit, initial, advance, mark, unmark, resultPath, activePath };
 }
 
 type Fixture = ReturnType<typeof fixture>;
 
-async function host(f: Fixture) {
+async function host(f: Fixture, env: NodeJS.ProcessEnv = f.env) {
   const { createHostEntry } = await import(hostEntry) as typeof import("./host.ts");
-  const entry = createHostEntry({ env: f.env });
+  const entry = createHostEntry({ env });
   const context = { signal: new AbortController().signal } as Parameters<typeof entry.handlers.status>[1];
   return {
-    status: () => entry.handlers.status(null, context),
+    status: (targets = true) => entry.handlers.status({ targets }, context),
     update: (target: string, hold: string | null = null) => entry.handlers.update({ target, hold }, context),
   };
 }
@@ -110,19 +124,35 @@ for (const [label, local, remote, dirty] of [
     assert.equal(status.ok, true);
     assert.deepEqual(status.checkout, {
       current, latest, ahead: local, behind: remote, diverged: local > 0 && remote > 0,
-      dirty, editedTargets: 0, pendingTargets: 0, onMain: true,
+      dirty, onMain: true,
     });
     assert.equal(f.git(f.source, "rev-parse", "origin/main"), f.initial);
   });
 }
 
-test("status counts local target edits and pending targets without exposing names", async (t) => {
+test("status returns edited paths only and leaves out script and pending paths", async (t) => {
   const f = fixture(t);
-  f.mark("status", baseline + "MM credentials_fixture.yaml\nD  deleted\n M pending\nMR another-script\n");
+  const edited = [join(f.root, ".gitconfig"), join(f.root, "file with spaces")];
+  f.mark("status", baseline + `MM ${edited[0]}\nD  ${edited[1]}\n M pending\nMR another-script\n`);
   const status = await (await host(f)).status();
-  assert.equal(status.checkout?.editedTargets, 2);
-  assert.equal(status.checkout?.pendingTargets, 2);
-  assert.doesNotMatch(JSON.stringify(status), /credentials_fixture|agent-plugins|another-script/);
+  const targets = status.targets;
+  assert.equal(targets?.editedTargets, 2);
+  assert.equal(targets?.pendingTargets, 2);
+  assert.deepEqual(targets?.editedPaths, edited);
+  assert.ok(targets && targets.checkedAt > 0);
+  assert.doesNotMatch(JSON.stringify(status), /agent-plugins|another-script|"pending"/);
+});
+
+test("a git-only check never renders chezmoi targets", async (t) => {
+  const f = fixture(t);
+  f.mark("status", "invalid template output\n");
+  const latest = f.advance();
+  const status = await (await host(f)).status(false);
+  assert.equal(status.ok, true);
+  assert.equal(status.checkout?.latest, latest);
+  assert.equal(status.checkout?.behind, 1);
+  assert.equal(status.targets, null);
+  assert.equal(maybeRead(join(f.root, "status-calls")), undefined);
 });
 
 for (const [reason, pattern] of [
@@ -139,13 +169,21 @@ for (const [reason, pattern] of [
     const target = reason === "ahead" ? f.initial : f.advance();
     if (reason === "dirty") writeFileSync(join(f.source, "untracked"), "local");
     if (reason === "ahead" || reason === "diverged") f.commit(f.source, "local");
-    if (reason === "edited") f.mark("status", baseline + "MM .config/private\n");
+    if (reason === "edited") f.mark("status", baseline + `MM ${join(f.root, ".config/private")}\n`);
     if (reason === "branch") f.git(f.source, "switch", "-c", "topic");
     if (reason === "stale") f.advance("newer");
     const before = f.git(f.source, "rev-parse", "HEAD");
     const reply = await (await host(f)).update(target, reason === "held" ? "owner hold" : null);
-    assert.equal(reply.ok, false);
-    assert.match(reply.reason, pattern);
+    if (reason === "held") {
+      assert.equal(reply.ok, false);
+      assert.match(reply.reason, pattern);
+    } else {
+      assert.equal(reply.ok, true);
+      const result = JSON.parse(await until(() => maybeRead(f.resultPath)));
+      assert.equal(result.id, reply.id);
+      assert.equal(result.outcome, "failed");
+      assert.match(result.tail.at(-1), pattern);
+    }
     assert.equal(f.git(f.source, "rev-parse", "HEAD"), before);
     assert.equal(maybeRead(join(f.root, "apply-argv")), undefined);
   });
@@ -208,7 +246,7 @@ test("post-apply verification fails when a target still differs", async (t) => {
   assert.doesNotMatch(JSON.stringify(result), /outstanding/);
 });
 
-test("detached apply survives a killed host process and a replacement reads its result", async (t) => {
+test("detached fallback survives a killed host process and a replacement reads its result", async (t) => {
   const f = fixture(t);
   const target = f.advance();
   f.mark("wait-to-apply");
@@ -226,6 +264,7 @@ test("detached apply survives a killed host process and a replacement reads its 
     once(child, "exit").then(([code]) => assert.fail(`Host exited before acknowledgement (${code})`)),
   ]);
   assert.equal(accepted.ok, true);
+  if (process.platform === "linux") assert.match(readFileSync(join(f.root, "scope-argv"), "utf8"), /--user\n--scope\n/);
   await until(() => maybeRead(join(f.root, "apply-argv")));
   const exited = once(child, "exit");
   child.kill("SIGKILL");
@@ -243,18 +282,120 @@ test("detached apply survives a killed host process and a replacement reads its 
 });
 
 
-test("an expired active record blocks updates until the host is checked", async (t) => {
+test("a dead updater on another boot becomes a failed result and can be retried", async (t) => {
   const f = fixture(t);
-  const active = join(dirname(f.resultPath), "active.json");
-  mkdirSync(dirname(active), { recursive: true });
-  writeFileSync(active, JSON.stringify({
-    id: "b05515b2-7324-4e90-8af0-1a1ec78fcd29", target: f.initial,
-    startedAt: Date.now() - 60 * 60_000,
+  mkdirSync(dirname(f.activePath), { recursive: true });
+  writeFileSync(f.activePath, JSON.stringify({
+    id: runId, target: f.initial, startedAt: Date.now(), pid: process.pid,
+    bootId: "a-different-boot", birth: null, commandPid: null,
   }));
   const client = await host(f);
-  const status = await client.status();
-  assert.equal(status.ok, false);
+  const status = await client.status(false);
+  assert.equal(status.ok, true);
   assert.equal(status.running, null);
-  assert.match(status.reason ?? "", /previous update.*check the host/i);
-  assert.equal((await client.update(f.initial)).ok, false);
+  assert.equal(status.lastUpdate?.id, runId);
+  assert.equal(status.lastUpdate?.outcome, "failed");
+  assert.match(status.lastUpdate?.tail.at(-1) ?? "", /interrupted/i);
+  assert.equal(maybeRead(f.activePath), undefined);
+  const retry = await client.update(f.initial);
+  assert.equal(retry.ok, true);
+  await until(() => {
+    const result = JSON.parse(readFileSync(f.resultPath, "utf8"));
+    return result.id === retry.id && result.outcome === "passed" ? true : undefined;
+  });
+});
+
+test("already-pulled dotfiles with pending targets can be applied", async (t) => {
+  const f = fixture(t);
+  f.mark("status", " M pending\n");
+  f.mark("status-after", baseline);
+  const client = await host(f);
+  const reply = await client.update(f.initial);
+  assert.equal(reply.ok, true);
+  const result = JSON.parse(await until(() => maybeRead(f.resultPath)));
+  assert.equal(result.outcome, "passed");
+  assert.equal(readFileSync(join(f.root, "apply-argv"), "utf8"), "apply --no-tty\n");
+});
+
+test("acceptance precedes template checks and records a refusal after a slow preflight", async (t) => {
+  const f = fixture(t);
+  const target = f.advance();
+  f.mark("wait-to-check");
+  f.mark("status", `MM ${join(f.root, ".gitconfig")}\n`);
+  const client = await host(f);
+  const reply = await Promise.race([client.update(target), sleep(2000, null, { ref: false })]);
+  assert.ok(reply?.ok);
+  const active = JSON.parse(readFileSync(f.activePath, "utf8"));
+  assert.equal(active.id, reply.id);
+  assert.ok(active.pid > 0);
+  if (process.platform === "linux" || process.platform === "darwin") assert.equal(typeof active.bootId, "string");
+  assert.equal(f.git(f.source, "rev-parse", "HEAD"), f.initial);
+  assert.equal(maybeRead(f.resultPath), undefined);
+  f.unmark("wait-to-check");
+  const result = JSON.parse(await until(() => maybeRead(f.resultPath)));
+  assert.equal(result.outcome, "failed");
+  assert.match(result.tail.at(-1), /locally edited/);
+  assert.equal(maybeRead(join(f.root, "apply-argv")), undefined);
+});
+
+test("Linux launches the updater through a transient user scope when available", { skip: process.platform !== "linux" }, async (t) => {
+  const f = fixture(t);
+  const real = process.env.DOTFILES_TEST_REAL_SCOPE === "1";
+  f.mark(real ? "use-real-scope" : "use-scope");
+  f.mark("wait-to-apply");
+  const client = await host(f, {
+    ...f.env, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR,
+    DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS,
+  });
+  const reply = await client.update(f.advance());
+  assert.equal(reply.ok, true);
+  await until(() => maybeRead(join(f.root, "apply-argv")));
+  if (real) {
+    const active = JSON.parse(readFileSync(f.activePath, "utf8"));
+    assert.ok(readFileSync(`/proc/${active.pid}/cgroup`, "utf8").includes(`bb-dotfiles-${reply.id}.scope`));
+  }
+  f.unmark("wait-to-apply");
+  const args = readFileSync(join(f.root, "scope-argv"), "utf8");
+  assert.match(args, /--user\n--scope\n/);
+  assert.match(args, /--unit=bb-dotfiles-/);
+  const result = JSON.parse(await until(() => maybeRead(f.resultPath)));
+  assert.equal(result.outcome, "passed");
+});
+
+test("a killed updater records failure and waits for its surviving apply before retry", async (t) => {
+  const f = fixture(t);
+  f.mark("wait-to-apply");
+  t.after(() => rmSync(join(f.root, "wait-to-apply"), { force: true }));
+  const client = await host(f);
+  const reply = await client.update(f.advance());
+  assert.equal(reply.ok, true);
+  await until(() => maybeRead(join(f.root, "apply-argv")));
+  const active = JSON.parse(readFileSync(f.activePath, "utf8"));
+  assert.equal(typeof active.pid, "number");
+  process.kill(active.pid, "SIGKILL");
+  const interrupted = await until(async () => {
+    const status = await client.status(false);
+    return status.lastUpdate?.id === reply.id ? status : undefined;
+  });
+  assert.equal(interrupted.lastUpdate?.outcome, "failed");
+  assert.match(interrupted.reason ?? "", /command.*previous.*running/i);
+  assert.equal((await client.update(reply.target)).ok, false);
+  f.unmark("wait-to-apply");
+  await until(async () => (await client.status(false)).ok ? true : undefined);
+  assert.equal(maybeRead(f.activePath), undefined);
+  const retry = await client.update(reply.target);
+  assert.equal(retry.ok, true);
+  await until(() => {
+    const result = JSON.parse(readFileSync(f.resultPath, "utf8"));
+    return result.id === retry.id && result.outcome === "passed" ? true : undefined;
+  });
+});
+
+test("edited target rows cannot expose non-path output", async (t) => {
+  const f = fixture(t);
+  f.mark("status", "MM opaque diagnostic from a template\n");
+  const status = await (await host(f)).status();
+  assert.equal(status.targets, null);
+  assert.match(status.targetError ?? "", /could not read.*path/i);
+  assert.doesNotMatch(JSON.stringify(status), /opaque diagnostic/);
 });

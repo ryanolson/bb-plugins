@@ -1,8 +1,8 @@
 # Dotfiles
 
-Dotfiles checks the chezmoi checkout for [dynamo-dotfiles](https://github.com/ryanolson/dynamo-dotfiles) on each BB machine. It checks connected machines every 30 minutes. Open **Settings → Installed plugins → Dotfiles** for machine status, **Refresh**, update results, and the **Update** button.
+Dotfiles checks the chezmoi checkout for [dynamo-dotfiles](https://github.com/ryanolson/dynamo-dotfiles) on each BB machine. It checks Git on connected machines every 30 minutes. Open **Settings → Installed plugins → Dotfiles** for machine status, **Check now**, update results, and the **Update** button.
 
-Ryan starts updates. An update can install packages and BB plugins. Agents never run `bb dotfiles update`. The schedule only checks status.
+Only Ryan starts updates or changes holds. This is a rule for agents. BB cannot tell an agent from the app when either calls the plugin RPC. An update can install packages and BB plugins.
 
 ## Commands
 
@@ -13,7 +13,9 @@ bb dotfiles hold --machine <name> --reason <text>
 bb dotfiles unhold --machine <name>
 ```
 
-Ryan can click **Update** or run the CLI with `--yes` from a terminal outside a BB thread. The CLI returns once the machine accepts the update. Run `bb dotfiles status` to see the result.
+Ryan can click **Update** or run the CLI with `--yes`. The CLI declines `update` and `unhold` requests with a BB thread ID. Agents never run either command, call the corresponding mutating RPCs, or edit the `holds` setting.
+
+The CLI returns once the updater records its start. Run `bb dotfiles status` to see the result and the last target check.
 
 Holds follow the host ID if a machine is renamed. The plugin starts with an empty hold list. Use this command to set the standing hold on `spark-p`.
 
@@ -23,13 +25,17 @@ bb dotfiles hold --machine spark-p --reason "don't pull dotfiles main until the 
 
 ## Checks and results
 
-Status reports HEAD (`current`), the live `origin/main` SHA (`latest`), ahead and behind counts, divergence, source dirtiness, and target counts. The first chezmoi status column counts local edits. The second counts pending changes. Script rows with `R` in the second column are excluded. Status fetches missing commit objects when it needs them to count history.
+Git status reports HEAD (`current`), live `origin/main` (`latest`), ahead and behind counts, divergence, and source dirtiness. The schedule and CLI status use this check without rendering templates.
 
-An update refuses a hold, a dirty source, ahead or diverged history, local target edits, a checkout off `main`, or a changed upstream SHA. The host uses a fast-forward-only pull to the approved SHA, then runs `chezmoi apply --no-tty` with a 15-minute limit. It checks HEAD and target status after apply. A failed apply can be retried when the safety checks pass.
+Opening Dotfiles settings or clicking **Check now** checks target files. The updater also checks targets. The first chezmoi status column counts local edits. The second counts pending changes. Script rows with `R` in the second column are excluded. Status shows edited paths and the time of the last target check.
 
-`~/.local/state/bb-dotfiles/result.json` stores the last pass or fail, exit code, and a short tail of stage messages. Command output, file paths, and file contents stay out of the report. The detached updater writes the result even if an install script reloads the plugin.
+An update refuses a hold, a dirty source, ahead or diverged history, local target edits, a checkout off `main`, or a changed upstream SHA. When HEAD matches upstream but targets are pending, the row still offers **Update** if the safety checks pass.
 
-If an update never completes, status blocks further runs. Ryan can remove `~/.local/state/bb-dotfiles/active.json` after checking that the updater and its commands have stopped.
+The updater records its start before preflight, which lets the host acknowledge it before slow checks run. It records refusals as failed results. It pulls with fast-forward only, then runs `chezmoi apply --no-tty` with a 15-minute limit. It verifies HEAD and target status after apply.
+
+`~/.local/state/bb-dotfiles/result.json` stores the last outcome, exit code, and a short tail of stage messages. Target checks include edited paths. All command output, diffs, and file contents stay private.
+
+On Linux, a systemd user scope keeps the updater outside the BB daemon cgroup. The updater uses a detached child when a user scope is unavailable. On the next status check, a dead updater becomes a failed result. If an old command is still running, status allows a retry once it exits.
 
 ## Development
 

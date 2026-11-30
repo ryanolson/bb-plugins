@@ -5,17 +5,20 @@ const id = "host_spark_p";
 const latest = "b".repeat(40);
 const behind = {
   ok: true, reason: null, running: null, lastUpdate: null,
+  targets: { checkedAt: 12345, editedTargets: 0, pendingTargets: 0, editedPaths: [] },
+  targetError: null,
   checkout: {
     current: "a".repeat(40), latest, ahead: 0, behind: 2, diverged: false,
-    dirty: false, editedTargets: 0, pendingTargets: 0, onMain: true,
+    dirty: false, onMain: true,
   },
 };
 
-async function fixture(onStatus = async () => behind) {
+async function fixture(onStatus = async (_input: any): Promise<any> => behind) {
   const { default: plugin } = await import("./server.ts");
   let saved = { holds: "{}" };
   let cli: any;
-  let rpc: any;
+  const rpc: any = {};
+  const rpcOptions = new Map<string, unknown>();
   let schedule: any;
   const cache = new Map();
   const calls: any[] = [];
@@ -24,20 +27,23 @@ async function fixture(onStatus = async () => behind) {
     storage: { kv: { get: (key: string) => cache.get(key), set: async (key: string, value: unknown) => { cache.set(key, value); } } },
     hosts: { experimental_client: () => ({ async call(method: string, input: unknown, options: { hostId: string }) {
       calls.push({ method, input, hostId: options.hostId });
-      return method === "status" ? onStatus() : { ok: true, id: "b05515b2-7324-4e90-8af0-1a1ec78fcd29", target: latest };
+      return method === "status" ? onStatus(input) : { ok: true, id: "b05515b2-7324-4e90-8af0-1a1ec78fcd29", target: latest };
     } }) },
     sdk: { hosts: { list: async () => [
       { id, name: "spark-p", status: "connected" },
       { id: "host_offline", name: "offline", status: "disconnected" },
     ] } },
     cli: { register: (registration: unknown) => { cli = registration; } },
-    rpc: { register: (_contract: unknown, handlers: unknown) => { rpc = handlers; } },
+    rpc: { register: (contract: Record<string, unknown>, handlers: object, options?: unknown) => {
+      Object.assign(rpc, handlers);
+      for (const method of Object.keys(contract)) rpcOptions.set(method, options);
+    } },
     background: { schedule: (name: string, cron: string, run: () => Promise<unknown>) => { schedule = { name, cron, run }; } },
     realtime: { publish() {} },
     onDispose() {},
   };
   await plugin(bb as unknown as Parameters<typeof plugin>[0]);
-  return { cli, rpc, schedule, calls, saved: () => saved };
+  return { cli, rpc, schedule, calls, rpcOptions, saved: () => saved };
 }
 
 const client = { experimental_caller: { kind: "client" } };
@@ -47,7 +53,7 @@ test("the schedule checks connected machines, caches status, and never applies",
   assert.equal(schedule.cron, "*/30 * * * *");
   await schedule.run();
   const rows = await rpc.snapshot(null, client);
-  assert.deepEqual(calls.map(({ method, hostId }) => [method, hostId]), [["status", id]]);
+  assert.deepEqual(calls.map(({ method, hostId, input }) => [method, hostId, input]), [["status", id, { targets: false }]]);
   assert.equal(rows.find((r: any) => r.hostId === id).status, "behind");
   assert.deepEqual(rows.find((r: any) => r.hostId === id).action, { kind: "update", label: "Update", target: latest });
   assert.equal(rows.find((r: any) => r.hostId === "host_offline").status, "blocked");
@@ -99,4 +105,57 @@ test("a probe started before acceptance cannot restore a stale Update action", a
   const rows = await refresh;
   assert.equal(rows.find((r: any) => r.hostId === id).status, "updating");
   assert.equal(rows.find((r: any) => r.hostId === id).action, null);
+});
+
+test("a git-only sweep preserves the last on-demand target paths and timestamp", async () => {
+  const path = "/test/home/.gitconfig";
+  const targetCheck = { ...behind.targets, editedTargets: 1, pendingTargets: 1, editedPaths: [path] };
+  const { rpc, schedule, calls } = await fixture(async (input) => ({
+    ...behind, targets: input?.targets ? targetCheck : null,
+  }));
+  await rpc.refresh(null, client);
+  await schedule.run();
+  const row = (await rpc.snapshot(null, client)).find((r: any) => r.hostId === id);
+  assert.deepEqual(calls.map((c) => c.input), [{ targets: true }, { targets: false }]);
+  assert.equal(row.status, "blocked");
+  assert.equal(row.action, null);
+  assert.deepEqual(row.targets, targetCheck);
+});
+
+test("already-pulled pending targets get an Update action", async () => {
+  const { rpc } = await fixture(async () => ({
+    ...behind,
+    checkout: { ...behind.checkout, current: latest, behind: 0 },
+    targets: { ...behind.targets, pendingTargets: 2 },
+  }));
+  const row = (await rpc.refresh(null, client)).find((r: any) => r.hostId === id);
+  assert.equal(row.status, "pending");
+  assert.equal(row.needsUpdate, true);
+  assert.equal(row.action?.target, latest);
+});
+
+test("unhold is guarded inside a thread and the update RPC is hidden from listings", async () => {
+  const { cli, rpcOptions, saved } = await fixture();
+  assert.equal((await cli.run(["hold", "--machine", "spark-p", "--reason", "keep it"], {})).exitCode, 0);
+  const reply = await cli.run(["unhold", "--machine", "spark-p"], { threadId: "thr_agent" });
+  assert.notEqual(reply.exitCode, 0);
+  assert.match(reply.stderr, /BB thread/);
+  assert.deepEqual(JSON.parse(saved().holds), { [id]: "keep it" });
+  assert.deepEqual(rpcOptions.get("update"), { experimental_discoverable: false });
+});
+
+test("polling an accepted update does not render templates", async () => {
+  const { rpc, calls } = await fixture();
+  await rpc.update({ hostId: id, target: latest }, client);
+  await rpc.poll(null, client);
+  assert.deepEqual(calls.map((c) => [c.method, c.input]), [
+    ["update", { target: latest, hold: null }],
+    ["status", { targets: false }],
+  ]);
+});
+
+test("CLI status refreshes Git and leaves target rendering to explicit app checks", async () => {
+  const { cli, calls } = await fixture();
+  assert.equal((await cli.run(["status", "--json"], {})).exitCode, 0);
+  assert.deepEqual(calls.map((call) => call.input), [{ targets: false }]);
 });

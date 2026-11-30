@@ -1,17 +1,19 @@
 import { cliCommand, defineCli, experimental_PluginRpcRefusal, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
-  blockedReason, canRetry, holdReason, hostContract, rpcContract, STATUS_TIMEOUT_MS,
+  blockedReason, holdReason, hostContract, needsUpdate, rpcContract, STATUS_TIMEOUT_MS,
   type HostStatus, type Machine,
 } from "./contract.ts";
 import { CHANNEL, statusLabel } from "./status-view.ts";
 
 const holdsSchema = z.record(z.string().min(1), holdReason);
-const cacheKey = (hostId: string) => `status:${hostId}`;
-const emptyStatus: HostStatus = { ok: false, checkout: null, reason: null, running: null, lastUpdate: null };
+const cacheKey = (hostId: string) => `status-v2:${hostId}`;
+const emptyStatus: HostStatus = {
+  ok: false, checkout: null, targets: null, targetError: null, reason: null, running: null, lastUpdate: null,
+};
 const machineOption = { type: "string", description: "Machine name or host ID", required: true } as const;
 type CachedStatus = { checkedAt: number; value: HostStatus };
-type Probe = { result: Promise<CachedStatus>; superseded?: Promise<CachedStatus> };
+type Probe = { includeTargets: boolean; result: Promise<CachedStatus>; superseded?: Promise<CachedStatus> };
 type Host = Awaited<ReturnType<BbPluginApi["sdk"]["hosts"]["list"]>>[number];
 
 function readHolds(json: string) {
@@ -24,26 +26,20 @@ function validHolds(json: string): boolean {
 }
 
 function rowFor(machine: Host, cached: CachedStatus | null, hold: string | null): Machine {
-  const { checkout, running, lastUpdate, ok, reason: probeReason } = cached?.value ?? emptyStatus;
+  const { checkout, targets, targetError, running, lastUpdate, ok, reason: probeReason } = cached?.value ?? emptyStatus;
   const blocked = machine.status !== "connected" ? "Machine is disconnected."
     : !ok ? probeReason ?? "Status has not been checked."
-    : !running && checkout ? blockedReason(checkout) : null;
-  const behind = (checkout?.behind ?? 0) > 0;
-  const needsUpdate = behind || (checkout !== null && canRetry(checkout, lastUpdate));
-  const status = hold !== null ? "held" : blocked !== null ? "blocked" : running ? "updating" : behind ? "behind" : "current";
+    : !running && checkout ? blockedReason(checkout, targets) ?? targetError : null;
+  const wanted = checkout !== null && needsUpdate(checkout, targets, lastUpdate);
+  const status = hold !== null ? "held" : blocked !== null ? "blocked" : running ? "updating"
+    : checkout && checkout.behind > 0 ? "behind" : wanted ? "pending" : "current";
   return {
     hostId: machine.id, name: machine.name, checkedAt: cached?.checkedAt ?? null,
-    status, reason: hold ?? blocked, checkout, running, lastUpdate,
-    current: checkout?.current ?? null, latest: checkout?.latest ?? null, needsUpdate,
-    action: needsUpdate && hold === null && blocked === null && running === null && checkout !== null
+    status, reason: hold ?? blocked, checkout, targets, targetError, running, lastUpdate,
+    current: checkout?.current ?? null, latest: checkout?.latest ?? null, needsUpdate: wanted,
+    action: wanted && hold === null && blocked === null && running === null && checkout !== null
       ? { kind: "update", label: "Update", target: checkout.latest } : null,
   };
-}
-
-function unavailable(row: Machine): string {
-  if (row.status === "held") return `Machine is held: ${row.reason}`;
-  if (row.status === "updating") return "A dotfiles update is already running.";
-  return row.reason ?? "The dotfiles are already current.";
 }
 
 export default function dotfiles(bb: BbPluginApi) {
@@ -68,34 +64,51 @@ export default function dotfiles(bb: BbPluginApi) {
   const machines = () => bb.sdk.hosts.list();
   const cachedFor = async (id: string) => await kv.get<CachedStatus>(cacheKey(id)) ?? null;
 
-  function probe(id: string): Promise<CachedStatus> {
+  function probe(id: string, includeTargets: boolean): Promise<CachedStatus> {
     const pending = probes.get(id);
-    if (pending) return pending.result;
+    if (pending) {
+      if (pending.includeTargets || !includeTargets) return pending.result;
+      return pending.result.then(() => probe(id, true));
+    }
     const work = (async () => {
       let value: HostStatus;
       try {
-        value = await host.call("status", null, { hostId: id, signal: lifecycle.signal, timeoutMs: STATUS_TIMEOUT_MS });
+        value = await host.call("status", { targets: includeTargets }, { hostId: id, signal: lifecycle.signal, timeoutMs: STATUS_TIMEOUT_MS });
       } catch {
         value = { ...emptyStatus, reason: "The machine did not answer the dotfiles status check." };
       }
       lifecycle.signal.throwIfAborted();
-      if (!value.ok || value.running) {
-        const previous = (await cachedFor(id))?.value;
-        value = { ...value, checkout: value.checkout ?? previous?.checkout ?? null, lastUpdate: value.lastUpdate ?? previous?.lastUpdate ?? null };
-      }
+      const previous = (await cachedFor(id))?.value;
+      const lastUpdate = value.lastUpdate ?? previous?.lastUpdate ?? null;
+      const previousTargets = previous?.targets ?? null;
+      const fromUpdate = lastUpdate?.targets ?? null;
+      const verified = fromUpdate && (previousTargets === null || fromUpdate.checkedAt > previousTargets.checkedAt);
+      value = {
+        ...value,
+        checkout: value.checkout ?? previous?.checkout ?? null,
+        lastUpdate,
+        targets: value.targets ?? (verified ? fromUpdate : previousTargets),
+        targetError: value.targetError ?? (value.targets || verified ? null : previous?.targetError ?? null),
+      };
       const cached = { checkedAt: Date.now(), value };
       const superseded = probes.get(id)?.superseded;
       if (superseded) return superseded;
       await kv.set(cacheKey(id), cached);
       return cached;
     })().finally(() => probes.delete(id));
-    probes.set(id, { result: work });
+    probes.set(id, { includeTargets, result: work });
     return work;
   }
 
-  async function snapshot(refresh = false): Promise<Machine[]> {
+  async function snapshot(mode: "snapshot" | "git" | "targets" | "poll" = "snapshot"): Promise<Machine[]> {
     const all = await machines();
-    if (refresh) await Promise.all(all.filter((machine) => machine.status === "connected").map((machine) => probe(machine.id)));
+    if (mode !== "snapshot") {
+      await Promise.all(all.map(async (machine) => {
+        if (machine.status !== "connected") return;
+        if (mode === "poll" && !(await cachedFor(machine.id))?.value.running) return;
+        await probe(machine.id, mode === "targets");
+      }));
+    }
     const saved = await holds();
     const rows = await Promise.all(all.map(async (machine) => rowFor(machine, await cachedFor(machine.id), Object.hasOwn(saved, machine.id) ? saved[machine.id] : null)));
     return rows.sort((a, b) => a.name.localeCompare(b.name) || a.hostId.localeCompare(b.hostId));
@@ -129,9 +142,10 @@ export default function dotfiles(bb: BbPluginApi) {
       if (Object.hasOwn(saved, machine.id)) throw new PluginCliError(`Machine is held: ${saved[machine.id]}`, { code: "held" });
       if (machine.status !== "connected") throw new PluginCliError("Machine is disconnected.", { code: "disconnected" });
       if (target === undefined) {
-        const row = rowFor(machine, await probe(machine.id), null);
-        if (row.action === null) throw new PluginCliError(unavailable(row), { code: "update_blocked" });
-        target = row.action.target;
+        const { value } = await probe(machine.id, false);
+        if (value.running) throw new PluginCliError("A dotfiles update is already running.", { code: "update_blocked" });
+        if (!value.ok || !value.checkout) throw new PluginCliError(value.reason ?? "Could not check the source.", { code: "update_blocked" });
+        target = value.checkout.latest;
       }
       const callSignal = signal ? AbortSignal.any([signal, lifecycle.signal]) : lifecycle.signal;
       callSignal.throwIfAborted();
@@ -170,13 +184,16 @@ export default function dotfiles(bb: BbPluginApi) {
     return machine.name;
   }
 
-  bb.background.schedule("status", "*/30 * * * *", async () => { await snapshot(true); publish(); });
-  bb.rpc.register(rpcContract, {
+  bb.background.schedule("status", "*/30 * * * *", async () => { await snapshot("git"); publish(); });
+  bb.rpc.register({ snapshot: rpcContract.snapshot, refresh: rpcContract.refresh, poll: rpcContract.poll }, {
     snapshot: () => snapshot(),
-    refresh: () => snapshot(true),
+    refresh: () => snapshot("targets"),
+    poll: () => snapshot("poll"),
+  });
+  bb.rpc.register({ update: rpcContract.update }, {
     async update({ hostId, target }, context) {
       if (context.experimental_caller.kind !== "client") {
-        throw new experimental_PluginRpcRefusal({ code: "forbidden", message: "Ryan must start dotfiles updates." });
+        throw new experimental_PluginRpcRefusal({ code: "forbidden", message: "Dotfiles updates are reserved for Ryan by rule. BB cannot tell an agent from the app." });
       }
       try {
         return await startUpdate(await resolveMachine(hostId, true), target);
@@ -185,21 +202,33 @@ export default function dotfiles(bb: BbPluginApi) {
         throw new experimental_PluginRpcRefusal({ code: "conflict", message: error.message });
       }
     },
-  });
+  }, { experimental_discoverable: false });
+
+  function outsideThread(threadId?: string) {
+    if (threadId) {
+      throw new PluginCliError("This command is reserved for Ryan by rule. The CLI declines requests with a BB thread ID.", { code: "thread_context" });
+    }
+  }
+
   bb.cli.register(defineCli({
     name: "dotfiles",
     summary: "Check chezmoi dotfiles status across BB machines",
     commands: {
       status: cliCommand({
-        summary: "Refresh and show machine status",
+        summary: "Check Git status and show the last target check",
         options: { json: { type: "boolean", description: "Print JSON" } },
         async run({ options }) {
-          const rows = await snapshot(true);
+          const rows = await snapshot("git");
           publish();
           if (options.json) return { exitCode: 0, stdout: `${JSON.stringify(rows, null, 2)}\n` };
           const lines = rows.map((row) => {
-            const last = row.lastUpdate ? `  Last update ${row.lastUpdate.outcome} (exit ${row.lastUpdate.exitCode})` : "";
-            return `${row.name}  ${statusLabel(row)}${last}`;
+            const result = row.lastUpdate;
+            const failure = result?.outcome === "failed" ? `  ${result.tail.at(-1) ?? ""}` : "";
+            const last = result ? `  Last update ${result.outcome} (exit ${result.exitCode})${failure}` : "";
+            const checked = row.targets ? `  Targets checked ${new Date(row.targets.checkedAt).toISOString()}` : "  Targets unchecked";
+            const paths = row.targets?.editedPaths.map((path) => `  ${JSON.stringify(path)}`) ?? [];
+            if (row.targets && row.targets.editedTargets > paths.length) paths.push("  Additional edited paths omitted");
+            return [`${row.name}  ${statusLabel(row)}${last}${checked}`, ...paths].join("\n");
           });
           return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
         },
@@ -208,7 +237,7 @@ export default function dotfiles(bb: BbPluginApi) {
         summary: "Start a dotfiles update. Ryan only. Agents never run this command.",
         options: { machine: machineOption, yes: { type: "boolean", description: "Confirm the update and its install scripts" } },
         async run({ options }, context) {
-          if (context.threadId) throw new PluginCliError("Ryan must start updates from the app or an owner terminal outside a BB thread.", { code: "owner_only" });
+          outsideThread(context.threadId);
           if (!options.yes) throw new PluginCliError("Pass --yes to confirm the update, or click Update in Dotfiles settings.", { code: "confirmation_required" });
           const machine = await resolveMachine(options.machine);
           const reply = await startUpdate(machine, undefined, context.signal);
@@ -228,7 +257,8 @@ export default function dotfiles(bb: BbPluginApi) {
       unhold: cliCommand({
         summary: "Remove the hold on a machine",
         options: { machine: machineOption },
-        async run({ options }) {
+        async run({ options }, context) {
+          outsideThread(context.threadId);
           const name = await setHold(options.machine, null);
           return { exitCode: 0, stdout: `Cleared the dotfiles hold on ${name}.\n` };
         },

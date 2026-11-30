@@ -1,17 +1,19 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { linkSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import {
-  blockedReason, canRetry, hostContract, runRecord, sha, updateReply, updateResult,
-  type Checkout, type HostStatus, type RunRecord, type UpdateReply, type UpdateResult,
+  blockedReason, hostContract, needsUpdate, runRecord, sha, STATUS_TIMEOUT_MS,
+  type Checkout, type HostStatus, type RunRecord, type TargetCheck, type UpdateReply,
 } from "./contract.ts";
+import { updateState } from "./update-state.ts";
 
 const COMMAND_TIMEOUT_MS = 15_000;
 const APPLY_TIMEOUT_MS = 15 * 60_000;
-const ACTIVE_DEADLINE_MS = 20 * 60_000;
+const START_TIMEOUT_MS = 8_000;
+const MAX_PATH_BYTES = 96 * 1024;
 const MAX_OUTPUT = 4 * 1024 * 1024;
 
 type Runner = ReturnType<typeof createRunner>;
@@ -30,13 +32,17 @@ function createRunner(env: NodeJS.ProcessEnv) {
     signal?: AbortSignal;
     timeout?: number;
     capture?: boolean;
+    trackCommand?: (pid: number) => void;
   } = {}): Promise<string> {
     return new Promise((resolve, reject) => {
-      const child = spawn(command, args, {
+      // Keep a mutating command gated until its process group is in the run record.
+      const gated = options.trackCommand !== undefined;
+      const child = spawn(gated ? "/bin/sh" : command, gated
+        ? ["-c", 'IFS= read -r ready || exit 125; exec "$@"', "dotfiles", command, ...args] : args, {
         cwd: env.HOME,
         env,
         detached: true,
-        stdio: ["ignore", options.capture === false ? "ignore" : "pipe", "ignore"],
+        stdio: [gated ? "pipe" : "ignore", options.capture === false ? "ignore" : "pipe", "ignore"],
       });
       const output: Buffer[] = [];
       let size = 0;
@@ -61,6 +67,15 @@ function createRunner(env: NodeJS.ProcessEnv) {
       child.on("error", (error: NodeJS.ErrnoException) => {
         failure ??= new CommandError(1, error.code === "ENOENT" ? `${command} is unavailable.` : `${label} could not run.`);
       });
+      child.stdin?.on("error", () => {});
+      if (options.trackCommand && child.pid !== undefined && !failure) {
+        try {
+          options.trackCommand(child.pid);
+          child.stdin?.end("ready\n");
+        } catch {
+          stop(new CommandError(1, `${label} could not record its process group.`));
+        }
+      }
       child.once("close", (code) => {
         clearTimeout(timer);
         options.signal?.removeEventListener("abort", abort);
@@ -82,17 +97,28 @@ async function sourcePath(run: Runner, signal?: AbortSignal): Promise<string> {
   return source;
 }
 
-async function targetCounts(run: Runner, signal?: AbortSignal) {
-  const status = await run("chezmoi status", "chezmoi", ["status", "--no-tty"], { signal });
+async function inspectTargets(run: Runner, signal?: AbortSignal): Promise<TargetCheck> {
+  const status = await run("chezmoi status", "chezmoi", ["status", "--no-tty", "--path-style", "absolute"], { signal });
+  const editedPaths: string[] = [];
   let editedTargets = 0;
   let pendingTargets = 0;
+  let pathBytes = 0;
   for (const line of status.split("\n")) {
     if (line === "" || line[1] === "R") continue;
     if (!/^[ ADM?]{2} /.test(line)) throw new CommandError(1, "Could not read chezmoi status columns.");
-    if (line[0] !== " ") editedTargets++;
+    if (line[0] !== " ") {
+      editedTargets++;
+      const path = line.slice(3);
+      if (!isAbsolute(path) || path.includes("\0")) throw new CommandError(1, "Could not read an edited target path from chezmoi status.");
+      const size = Buffer.byteLength(JSON.stringify(path)) + 1;
+      if (pathBytes + size <= MAX_PATH_BYTES) {
+        editedPaths.push(path);
+        pathBytes += size;
+      }
+    }
     if (line[1] !== " ") pendingTargets++;
   }
-  return { editedTargets, pendingTargets };
+  return { checkedAt: Date.now(), editedTargets, pendingTargets, editedPaths };
 }
 
 function parseSha(output: string): string {
@@ -103,12 +129,11 @@ function parseSha(output: string): string {
 
 async function inspect(run: Runner, source: string, signal?: AbortSignal): Promise<Checkout> {
   const git = (label: string, ...args: string[]) => run(label, "git", ["-C", source, ...args], { signal });
-  const [head, upstream, changes, branchRef, targets] = await Promise.all([
+  const [head, upstream, changes, branchRef] = await Promise.all([
     git("git rev-parse", "rev-parse", "HEAD"),
     git("git ls-remote origin/main", "ls-remote", "--exit-code", "origin", "refs/heads/main"),
     git("git status", "status", "--porcelain", "-z", "--untracked-files=normal"),
     git("git rev-parse branch", "rev-parse", "--symbolic-full-name", "HEAD"),
-    targetCounts(run, signal),
   ]);
   const current = parseSha(head);
   const latest = parseSha(upstream.split("\t", 1)[0]);
@@ -129,157 +154,148 @@ async function inspect(run: Runner, source: string, signal?: AbortSignal): Promi
     current, latest, ahead, behind, diverged: ahead > 0 && behind > 0,
     dirty: changes.length > 0,
     onMain: branchRef.trim() === "refs/heads/main",
-    ...targets,
   };
-}
-
-function statePaths(env: NodeJS.ProcessEnv) {
-  const dir = join(env.HOME || homedir(), ".local", "state", "bb-dotfiles");
-  return { dir, active: join(dir, "active.json"), result: join(dir, "result.json") };
-}
-
-function readRecord<T>(path: string, schema: { parse(input: unknown): T }): T | null {
-  try {
-    return schema.parse(JSON.parse(readFileSync(path, "utf8")));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw new CommandError(1, "Could not read the dotfiles update state.");
-  }
 }
 
 function updateEnvironment(base: NodeJS.ProcessEnv) {
   return { ...base, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" };
 }
 
-function lock(paths: ReturnType<typeof statePaths>, record: RunRecord) {
-  mkdirSync(paths.dir, { recursive: true, mode: 0o700 });
-  const temporary = join(paths.dir, `${record.id}.active`);
-  writeFileSync(temporary, JSON.stringify(record), { mode: 0o600, flag: "wx" });
-  try {
-    linkSync(temporary, paths.active);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new CommandError(1, "A dotfiles update is already running.");
-    throw error;
-  } finally {
-    unlinkSync(temporary);
-  }
-}
+type State = ReturnType<typeof updateState>;
 
 // The detached process imports this bundle before any script can reload the plugin.
-export async function runDetachedUpdate(target: string) {
+export async function runDetachedUpdate(input: unknown) {
+  const record = runRecord.parse(input);
+  if (Date.now() - record.startedAt > START_TIMEOUT_MS) return;
   const run = createRunner(updateEnvironment(process.env));
-  const paths = statePaths(process.env);
-  const record = { id: randomUUID(), target: sha.parse(target), startedAt: Date.now() };
+  const state = updateState(process.env);
+  if (!state.start(record)) return;
+  const target = record.target;
   const tail: string[] = [];
-  let locked = false;
-  let accepted = false;
   let exitCode = 0;
-  function acknowledge(reply: UpdateReply) {
-    if (process.connected) process.send?.(reply, () => { if (process.connected) process.disconnect?.(); });
-  }
+  let canRetry = false;
+  let targets: TargetCheck | undefined;
+  const trackCommand = (pid: number) => state.trackCommand(record.id, pid);
+
   try {
-    lock(paths, record);
-    locked = true;
     const source = await sourcePath(run);
     const checkout = await inspect(run, source);
-    const refusal = blockedReason(checkout);
-    if (refusal) throw new CommandError(1, refusal);
+    const gitRefusal = blockedReason(checkout, null);
+    if (gitRefusal) throw new CommandError(1, gitRefusal);
     if (checkout.latest !== target) throw new CommandError(1, "origin/main changed. Refresh status before updating.");
-    if (checkout.behind === 0 && !canRetry(checkout, readRecord(paths.result, updateResult))) {
+    targets = await inspectTargets(run);
+    const targetRefusal = blockedReason(checkout, targets);
+    if (targetRefusal) throw new CommandError(1, targetRefusal);
+    if (!needsUpdate(checkout, targets, state.observe().lastUpdate)) {
       throw new CommandError(1, "The dotfiles are already current.");
     }
-    // Send acceptance before the apply can reload the plugin.
-    if (!process.connected) return;
-    await new Promise<void>((resolve, reject) => {
-      process.send?.({ ok: true, id: record.id, target }, (error) => {
-        if (error) reject(error);
-        else resolve();
-      });
-    });
-    accepted = true;
-    if (process.connected) process.disconnect?.();
 
-    const git = (label: string, args: string[], capture: boolean) => run(label, "git", ["-C", source, ...args], { capture });
-    const readHead = async () => parseSha(await git("git rev-parse", ["rev-parse", "HEAD"], true));
-    await git("git pull", ["pull", "--ff-only", "--no-rebase", "origin", target], false);
+    const readHead = async () => parseSha(await run("git rev-parse", "git", ["-C", source, "rev-parse", "HEAD"]));
+    canRetry = true;
+    await run("git pull", "git", ["-C", source, "pull", "--ff-only", "--no-rebase", "origin", target], { capture: false, trackCommand });
     tail.push("Fast-forward pull completed.");
     if (await readHead() !== target) throw new CommandError(1, "HEAD did not match the approved SHA after pull.");
-    const { editedTargets } = await targetCounts(run);
-    if (editedTargets > 0) throw new CommandError(1, `Found ${editedTargets} locally edited target(s) after pull.`);
-    await run("chezmoi apply", "chezmoi", ["apply", "--no-tty"], { timeout: APPLY_TIMEOUT_MS, capture: false });
+    targets = await inspectTargets(run);
+    if (targets.editedTargets > 0) throw new CommandError(1, `Found ${targets.editedTargets} locally edited target(s) after pull.`);
+    await run("chezmoi apply", "chezmoi", ["apply", "--no-tty"], { timeout: APPLY_TIMEOUT_MS, capture: false, trackCommand });
     tail.push("chezmoi apply completed.");
-    const [head, counts] = await Promise.all([readHead(), targetCounts(run)]);
-    if (head !== target) throw new CommandError(1, "HEAD did not match the approved SHA after apply.");
-    if (counts.editedTargets > 0 || counts.pendingTargets > 0) {
-      throw new CommandError(1, `Verification found ${counts.pendingTargets} target(s) still pending and ${counts.editedTargets} with local edits.`);
+    targets = await inspectTargets(run);
+    if (await readHead() !== target) throw new CommandError(1, "HEAD did not match the approved SHA after apply.");
+    if (targets.editedTargets > 0 || targets.pendingTargets > 0) {
+      throw new CommandError(1, `Verification found ${targets.pendingTargets} target(s) still pending and ${targets.editedTargets} with local edits.`);
     }
     tail.push("Verified HEAD and managed targets.");
   } catch (error) {
     const failure = safeFailure(error);
     exitCode = failure.exitCode;
-    if (!accepted) acknowledge({ ok: false, reason: failure.message });
-    else tail.push(failure.message);
-  } finally {
-    if (accepted) {
-      const result: UpdateResult = {
-        ...record, outcome: exitCode === 0 ? "passed" : "failed", exitCode, finishedAt: Date.now(), tail,
-      };
-      const temporary = join(paths.dir, `${record.id}.result`);
-      writeFileSync(temporary, `${JSON.stringify(result)}\n`, { mode: 0o600, flag: "wx" });
-      renameSync(temporary, paths.result);
-    }
-    if (locked) unlinkSync(paths.active);
+    tail.push(failure.message);
   }
+  state.finish({
+    ...record, outcome: exitCode === 0 ? "passed" : "failed", exitCode, finishedAt: Date.now(), tail, canRetry, targets,
+  });
+}
+
+async function launch(
+  executable: string, args: string[], env: NodeJS.ProcessEnv, state: State, record: RunRecord, signal: AbortSignal,
+): Promise<"accepted" | "busy" | "exited"> {
+  signal.throwIfAborted();
+  const child = spawn(executable, args, { cwd: env.HOME || homedir(), env, detached: true, stdio: "ignore" });
+  let exited = false;
+  child.once("error", () => { exited = true; });
+  child.once("exit", () => { exited = true; });
+  child.unref();
+  while (!signal.aborted) {
+    const { active, lastUpdate } = state.observe();
+    if (active?.id === record.id || lastUpdate?.id === record.id) return "accepted";
+    if (exited) return active ? "busy" : "exited";
+    await sleep(25, undefined, { signal });
+  }
+  signal.throwIfAborted();
+  return "exited";
 }
 
 export function createHostEntry({ env = process.env }: { env?: NodeJS.ProcessEnv } = {}) {
-  const paths = statePaths(env);
+  const state = updateState(env);
   return experimental_defineHostEntry({
     contract: hostContract,
     handlers: {
-      async status(_input, { signal }): Promise<HostStatus> {
-        let lastUpdate = null;
+      async status({ targets: includeTargets }, { signal }): Promise<HostStatus> {
+        const empty = { running: null, lastUpdate: null, checkout: null, targets: null, targetError: null };
+        let recorded;
         try {
-          const running = readRecord(paths.active, runRecord);
-          lastUpdate = readRecord(paths.result, updateResult);
-          if (running && Date.now() - running.startedAt > ACTIVE_DEADLINE_MS) {
-            throw new CommandError(1, "The previous update did not finish. Ryan must check the host before clearing the update lock.");
-          }
-          if (running) return { ok: true, checkout: null, reason: null, running, lastUpdate };
-          const run = createRunner(updateEnvironment(env));
-          const checkout = await inspect(run, await sourcePath(run, signal), signal);
-          return { ok: true, checkout, reason: null, running: null, lastUpdate };
+          recorded = state.read();
+        } catch {
+          return { ...empty, ok: false, reason: "Could not read the dotfiles update state." };
+        }
+        if (recorded.running || recorded.reason) return { ...empty, ...recorded, ok: recorded.reason === null };
+
+        const bounded = AbortSignal.any([signal, AbortSignal.timeout(STATUS_TIMEOUT_MS - 5_000)]);
+        const run = createRunner(updateEnvironment(env));
+        let checkout;
+        try {
+          checkout = await inspect(run, await sourcePath(run, bounded), bounded);
         } catch (error) {
-          return { ok: false, checkout: null, reason: safeFailure(error).message, running: null, lastUpdate };
+          return { ...empty, ...recorded, ok: false, reason: safeFailure(error).message };
+        }
+
+        const status = { ...empty, ...recorded, ok: true, checkout };
+        if (!includeTargets) return status;
+        try {
+          return { ...status, targets: await inspectTargets(run, bounded) };
+        } catch (error) {
+          return { ...status, targetError: safeFailure(error).message };
         }
       },
+
       async update({ target, hold }, { signal }): Promise<UpdateReply> {
-        if (hold !== null) return { ok: false, reason: `Machine is held: ${hold}` };
+        if (hold !== null) return { ok: false, reason: `Machine is held (${hold}).` };
         if (signal.aborted) return { ok: false, reason: "Update request was cancelled." };
-        const child = spawn(process.execPath, [
+        try {
+          const current = state.read();
+          if (current.reason) return { ok: false, reason: current.reason };
+          if (current.running) return { ok: false, reason: "A dotfiles update is already running." };
+        } catch {
+          return { ok: false, reason: "Could not read the dotfiles update state." };
+        }
+        const record = { id: randomUUID(), target, startedAt: Date.now() };
+        const args = [
           "--input-type=module", "-e",
-          "const host = await import(process.argv[1]); await host.runDetachedUpdate(process.argv[2]);",
-          import.meta.url, target,
-        ], { cwd: env.HOME || homedir(), env, detached: true, stdio: ["ignore", "ignore", "ignore", "ipc"] });
-        return new Promise((resolve) => {
-          let finished = false;
-          function finish(reply: UpdateReply) {
-            if (finished) return;
-            finished = true;
-            signal.removeEventListener("abort", cancel);
-            if (child.connected) child.disconnect();
-            child.unref();
-            resolve(reply);
-          }
-          function cancel() { finish({ ok: false, reason: "Update request was cancelled. Refresh to check whether it started." }); }
-          signal.addEventListener("abort", cancel, { once: true });
-          child.once("message", (message) => {
-            const reply = updateReply.safeParse(message);
-            finish(reply.success ? reply.data : { ok: false, reason: "The detached updater returned an invalid reply." });
-          });
-          child.once("exit", () => finish({ ok: false, reason: "The detached updater exited before accepting the update." }));
-          child.once("error", () => finish({ ok: false, reason: "Could not start the detached updater." }));
-        });
+          "const host = await import(process.argv[1]); await host.runDetachedUpdate(JSON.parse(process.argv[2]));",
+          import.meta.url, JSON.stringify(record),
+        ];
+        const bounded = AbortSignal.any([signal, AbortSignal.timeout(START_TIMEOUT_MS)]);
+        try {
+          // A new scope leaves the BB daemon's cgroup and inherits its environment.
+          let launched = process.platform === "linux"
+            ? await launch("systemd-run", ["--user", "--scope", "--collect", "--quiet", `--unit=bb-dotfiles-${record.id}`, "--", process.execPath, ...args], env, state, record, bounded)
+            : "exited";
+          if (launched === "exited") launched = await launch(process.execPath, args, env, state, record, bounded);
+          if (launched === "accepted") return { ok: true, id: record.id, target };
+          if (launched === "busy") return { ok: false, reason: "A dotfiles update is already running." };
+          return { ok: false, reason: "The updater exited before recording its start." };
+        } catch {
+          return { ok: false, reason: "The updater did not acknowledge its start. Check status to see whether it started." };
+        }
       },
     },
   });

@@ -14,11 +14,11 @@ function DotfilesSettings() {
   const [updateError, setUpdateError] = useState<string | null>(null);
   const sequence = useRef(0);
 
-  const load = useCallback(async (refresh: boolean) => {
+  const load = useCallback(async (method: "refresh" | "snapshot" | "poll") => {
     const request = ++sequence.current;
-    if (refresh) setRefreshing(true);
+    if (method === "refresh") setRefreshing(true);
     try {
-      const result = await rpc.call(refresh ? "refresh" : "snapshot", null);
+      const result = await rpc.call(method, null);
       if (request === sequence.current) {
         setRows(result);
         setLoadError(null);
@@ -26,17 +26,23 @@ function DotfilesSettings() {
     } catch (error) {
       if (request === sequence.current) setLoadError(error instanceof Error ? error.message : "Could not load dotfiles status.");
     } finally {
-      if (refresh) setRefreshing(false);
+      if (method === "refresh") setRefreshing(false);
     }
   }, [rpc]);
 
-  useEffect(() => { void load(true); }, [load]);
-  useRealtime(CHANNEL, () => { if (!refreshing) void load(false); });
+  useEffect(() => { void load("refresh"); }, [load]);
+  useRealtime(CHANNEL, () => { if (!refreshing) void load("snapshot"); });
   const updating = rows?.some((row) => row.running !== null && row.status !== "blocked");
   useEffect(() => {
     if (!updating || refreshing) return;
-    const timer = setTimeout(() => { void load(true); }, 4_000);
-    return () => clearTimeout(timer);
+    let polling = false;
+    const timer = setInterval(async () => {
+      if (polling) return;
+      polling = true;
+      await load("poll");
+      polling = false;
+    }, 4_000);
+    return () => clearInterval(timer);
   }, [load, updating, refreshing]);
 
   async function update(row: Machine) {
@@ -48,15 +54,15 @@ function DotfilesSettings() {
     } catch (error) {
       setUpdateError(error instanceof Error ? error.message : `Could not update ${row.name}.`);
     } finally {
-      await load(true);
+      await load("poll");
       setPending(null);
     }
   }
 
   return (
     <div className="space-y-3 text-sm">
-      <button className={button} type="button" disabled={refreshing} onClick={() => void load(true)}>
-        {refreshing ? "Refreshing…" : "Refresh"}
+      <button className={button} type="button" disabled={refreshing} onClick={() => void load("refresh")}>
+        {refreshing ? "Checking…" : "Check now"}
       </button>
       {loadError && <p role="alert" className="text-destructive">{loadError}</p>}
       {updateError && <p role="alert" className="text-destructive">{updateError}</p>}
@@ -77,6 +83,19 @@ function DotfilesSettings() {
                   <th scope="row" className="px-3 py-3 font-medium">{row.name}</th>
                   <td className="space-y-2 px-3 py-3">
                     <div>{statusLabel(row)}</div>
+                    <div className="text-xs text-muted-foreground">
+                      {row.targets ? (
+                        <>Targets checked <time dateTime={new Date(row.targets.checkedAt).toISOString()}>
+                          {new Date(row.targets.checkedAt).toLocaleString()}
+                        </time></>
+                      ) : "Targets unchecked"}
+                    </div>
+                    {!!row.targets?.editedPaths.length && (
+                      <ul className="list-disc space-y-0.5 pl-4 text-xs">
+                        {row.targets.editedPaths.map((path, index) => <li key={index} className="break-all">{path}</li>)}
+                        {row.targets.editedTargets > row.targets.editedPaths.length && <li>Additional edited paths omitted</li>}
+                      </ul>
+                    )}
                     {row.action && (
                       <button className={button} type="button" disabled={pending !== null} aria-label={`Update ${row.name}`} onClick={() => void update(row)}>
                         {pending === row.hostId ? "Starting…" : row.action.label}
