@@ -1,6 +1,6 @@
 # Dotfiles
 
-Dotfiles checks the chezmoi checkout for [dynamo-dotfiles](https://github.com/ryanolson/dynamo-dotfiles) on each BB machine. It checks Git on connected machines every 30 minutes. Open **Settings → Installed plugins → Dotfiles** for machine status, **Check now**, update results, and the **Update** button.
+Dotfiles checks the chezmoi checkout for [dynamo-dotfiles](https://github.com/ryanolson/dynamo-dotfiles) on each BB machine. It checks Git on connected machines every 30 minutes. Open **Settings**, then **Dotfiles** in the sidebar, for machine status, **Check now**, update results, and the **Update** and **Update all** buttons. **Update all** asks for confirmation, then starts every machine that offers **Update**. Each machine gets the same checks as its own button, and the page lists any machine that refused.
 
 Only Ryan starts updates or changes holds. This is a rule for agents. BB cannot tell an agent from the app when either calls the plugin RPC. An update can install packages and BB plugins.
 
@@ -15,7 +15,7 @@ bb dotfiles hold --machine <name> --reason <text>
 bb dotfiles unhold --machine <name>
 ```
 
-Ryan can click **Update** or run the CLI with `--yes`. The CLI declines `update` and `unhold` requests with a BB thread ID. Agents never run either command, call the corresponding mutating RPCs, or edit the `holds` setting.
+Ryan can click **Update** or **Update all**, or run the CLI with `--yes`. The CLI declines `update` and `unhold` requests with a BB thread ID. Agents never run either command, call the corresponding mutating RPCs, or edit the `holds` setting.
 
 The CLI returns once the updater records its start. Run `bb dotfiles status` to see the result and the last target check.
 

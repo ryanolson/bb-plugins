@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { definePluginApp, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { Machine, rpcContract } from "./contract.ts";
-import { CHANNEL, statusLabel } from "./status-view.ts";
+import { CHANNEL, statusLabel, updatable, updateAll } from "./status-view.ts";
 
 const button = "rounded-md border border-input px-3 py-1.5 font-medium hover:bg-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50";
 
@@ -12,6 +12,7 @@ function DotfilesSettings() {
   const [pending, setPending] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [confirmAll, setConfirmAll] = useState(false);
   const sequence = useRef(0);
 
   const load = useCallback(async (method: "refresh" | "snapshot" | "poll") => {
@@ -59,11 +60,43 @@ function DotfilesSettings() {
     }
   }
 
+  async function updateEvery() {
+    if (!rows) return;
+    setConfirmAll(false);
+    setPending("all");
+    setUpdateError(null);
+    try {
+      const { failed } = await updateAll(rows, (input) => rpc.call("update", input));
+      if (failed.length > 0) setUpdateError(failed.map(({ name, message }) => `${name}: ${message}`).join(" "));
+    } finally {
+      await load("poll");
+      setPending(null);
+    }
+  }
+
+  const ready = rows ? updatable(rows) : [];
+
   return (
     <div className="space-y-3 text-sm">
-      <button className={button} type="button" disabled={refreshing} onClick={() => void load("refresh")}>
-        {refreshing ? "Checking…" : "Check now"}
-      </button>
+      <div className="flex flex-wrap items-center gap-2">
+        <button className={button} type="button" disabled={refreshing} onClick={() => void load("refresh")}>
+          {refreshing ? "Checking…" : "Check now"}
+        </button>
+        {!confirmAll && (
+          <button className={button} type="button" disabled={pending !== null || ready.length === 0} onClick={() => setConfirmAll(true)}>
+            {pending === "all" ? "Starting…" : `Update all (${ready.length})`}
+          </button>
+        )}
+      </div>
+      {confirmAll && (
+        <div role="alertdialog" aria-label="Confirm update all" className="space-y-2 rounded-md border border-border p-3">
+          <p>Update {ready.length} machine{ready.length === 1 ? "" : "s"}: {ready.map((row) => row.name).join(", ")}. Each update runs the dotfiles install scripts.</p>
+          <div className="flex gap-2">
+            <button className={button} type="button" disabled={pending !== null || ready.length === 0} onClick={() => void updateEvery()}>Confirm</button>
+            <button className={button} type="button" onClick={() => setConfirmAll(false)}>Cancel</button>
+          </div>
+        </div>
+      )}
       {loadError && <p role="alert" className="text-destructive">{loadError}</p>}
       {updateError && <p role="alert" className="text-destructive">{updateError}</p>}
       {rows?.length === 0 && <p className="text-muted-foreground">No machines enrolled.</p>}
