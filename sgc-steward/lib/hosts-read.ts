@@ -64,7 +64,7 @@ async function readWaiting(sdk: PluginBbSdk): Promise<HostsInput["waiting"]> {
   const ids = [...new Set(rows.map((row) => row.threadId))];
   const hostOf = new Map<string, string | null>();
   for (let start = 0; start < ids.length; start += THREAD_IDS_PER_CALL) {
-    const threads = await sdk.threads.list({ threadIds: ids.slice(start, start + THREAD_IDS_PER_CALL), includeHidden: true });
+    const threads = await sdk.threads.list({ threadIds: ids.slice(start, start + THREAD_IDS_PER_CALL), includeHidden: true, limit: THREAD_IDS_PER_CALL });
     for (const thread of threads) hostOf.set(thread.id, thread.environmentHostId);
   }
   return rows.map((row) => ({ threadId: row.threadId, createdAt: row.createdAt, hostId: hostOf.get(row.threadId) ?? null }));

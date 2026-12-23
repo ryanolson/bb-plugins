@@ -67,7 +67,7 @@ export interface IssueFacts {
 /** A thread's issue, by how strongly the thread names it. */
 export type IssueLink = "claim" | "title" | "brief";
 
-/** What `environments.status` says about the thread's checkout. */
+/** What bb's git status says about the thread's checkout. */
 export interface EnvFacts {
   /** False when bb could not read the status: archiving is then unsafe. */
   known: boolean;

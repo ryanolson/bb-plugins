@@ -13,6 +13,7 @@
 import type Database from "better-sqlite3";
 import type { BbPluginApi, PluginThreadEventPayloads } from "@get-bb/plugin-sdk";
 import { PluginCliError, cliCommand } from "@get-bb/plugin-sdk";
+import { gitStatus, remoteBranches } from "./lib/git-read.ts";
 import type { LifecycleIssue, LinearClient } from "./lib/linear.ts";
 import { Refusal } from "./lib/refusal.ts";
 import { TURN_PAGE, TURN_PAGES, composeArchive, parentText, startedText, type ArchiveRecord, type ArchiveSource, type ArchiveView } from "./lib/archive-view.ts";
@@ -178,19 +179,19 @@ function linkOf(issue: IssueWithComments, threadId: string): IssueLink {
 /** Whether a remote has a branch of this name. A failed or cut-off read says no. */
 async function onRemote(sdk: Sdk, environmentId: string, branch: string): Promise<boolean> {
   try {
-    const { remoteBranches } = await sdk.environments.diffBranches({ environmentId, query: branch, limit: "100" });
-    return remoteBranches.some((name) => name === branch || name.endsWith(`/${branch}`));
+    return (await remoteBranches(sdk, environmentId, branch)).some((name) => name === branch || name.endsWith(`/${branch}`));
   } catch {
     return false;
   }
 }
 
-/** What `environments.status` says about a checkout, as the safety rules read it. */
+/** What bb's git status says about a checkout, as the safety rules read it. */
 export async function readEnv(sdk: Sdk, environmentId: string): Promise<EnvFacts> {
   try {
-    const status = await sdk.environments.status({ environmentId });
+    const status = await gitStatus(sdk, environmentId);
     if (status.outcome === "not_applicable") return { known: true, clean: true, ahead: false, branch: null, head: null, detail: null };
     if (status.outcome === "unavailable") return { known: false, clean: false, ahead: false, branch: null, head: null, detail: status.failure.message };
+    if (status.outcome === "failed") return { known: false, clean: false, ahead: false, branch: null, head: null, detail: status.message };
     const { workspace } = status;
     const tree = workspace.workingTree.state;
     const merge = workspace.mergeBase;

@@ -45,7 +45,7 @@ export interface FakeThread {
   lifecycleOwnerThreadId?: string | null;
 }
 
-export const EVERY_READ = new Set(["hosts.list", "threads.list", "threads.context", "threads.defaultExecutionOptions", "threads.queuedMessages.list", "environments.status", "environments.diffBranches"]);
+export const EVERY_READ = new Set(["hosts.list", "threads.list", "threads.context", "threads.defaultExecutionOptions", "threads.queuedMessages.list", "plugins.callRpc"]);
 export const CLEAN_ENV = { outcome: "available", workspace: { checkout: { kind: "branch", branchName: "f", headSha: "abc" }, mergeBase: { aheadCount: 0 }, workingTree: { state: "clean", hasUncommittedChanges: false } } };
 
 /** The plugin on a fake bb with a clock the test moves, a few threads, and a Linear with issues. */
@@ -57,6 +57,8 @@ export async function lifecycleSetup(threads: FakeThread[], options: { key?: str
     threads,
     env: new Map<string, unknown>(),
     remote: new Map<string, string[]>(),
+    /** The git status bb gives for an environment; a test replaces it to change the answer between reads. */
+    gitStatus: (async (environmentId: string) => state.env.get(environmentId) ?? CLEAN_ENV) as (environmentId: string) => Promise<unknown>,
     listFails: false,
     archived: new Set<string>(),
     /**
@@ -179,14 +181,16 @@ export async function lifecycleSetup(threads: FakeThread[], options: { key?: str
     const children = live.filter((thread) => thread.parentThreadId === threadId).length;
     return { nonDeletedChildCount: children, unarchivedDescendantCount: below.length };
   });
-  sdk.stub("environments.status", async (args: unknown) => structuredClone(state.env.get((args as { environmentId: string }).environmentId) ?? CLEAN_ENV));
-  sdk.stub("environments.diffBranches", async (args: unknown) => ({
-    branches: [],
-    branchesTruncated: false,
-    remoteBranches: state.remote.get((args as { environmentId: string }).environmentId) ?? [],
-    remoteBranchesTruncated: false,
-    selectedBranch: null,
-  }));
+  /** bb's git plugin: `status` and `branches` are the only RPCs a pass may call. */
+  sdk.stub("plugins.callRpc", async (args: unknown) => {
+    const { pluginId, method, input } = args as { pluginId: string; method: string; input: { keys: string[]; environmentId: string } };
+    assert.equal(pluginId, "bb--git");
+    if (method === "status") {
+      return Object.fromEntries(await Promise.all(input.keys.map(async (key) => [key, structuredClone(await state.gitStatus(key))])));
+    }
+    assert.equal(method, "branches");
+    return { branches: [], branchesTruncated: false, remoteBranches: state.remote.get(input.environmentId) ?? [], remoteBranchesTruncated: false, selectedBranch: null };
+  });
   const issue = (identifier: string, stateId: string, labels: string[] = []): FakeIssue => {
     const made = kit.linear.addIssue(identifier, labels, "TEAM");
     const found = kit.linear.states.find((candidate) => candidate.id === stateId)!;

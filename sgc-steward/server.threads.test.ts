@@ -359,11 +359,11 @@ test("a thread that turned unsafe between the decision and the action is refused
   const t = await lifecycleSetup([{ id: "thr_done", title: "1: finished" }], { settings: ACT });
   const issue = t.issue("TEAM-1", "state-done");
   let reads = 0;
-  t.sdk.stub("environments.status", async () => {
+  t.state.gitStatus = async () => {
     reads += 1;
     const tree = reads === 1 ? "clean" : "dirty_uncommitted";
     return { ...CLEAN_ENV, workspace: { ...CLEAN_ENV.workspace, workingTree: { state: tree, hasUncommittedChanges: tree !== "clean" } } };
-  });
+  };
   await t.pass();
   assert.ok(reads >= 2, "the checkout is read again before the action");
   assert.deepEqual(t.acted, []);
@@ -1066,13 +1066,27 @@ test("archive-done turned off after the decision stops the archive", async () =>
   assert.deepEqual(t.acted, []);
 });
 
+for (const [what, status] of [
+  ["failed", { outcome: "failed", message: "git timed out" }],
+  ["in a shape this plugin does not know", { outcome: "partial" }],
+] as const) {
+  test(`a finished thread whose git status is ${what} is not archived`, async () => {
+    const t = await lifecycleSetup([{ id: "thr_done", title: "1: finished" }], { settings: ACT });
+    t.issue("TEAM-1", "state-done");
+    t.state.gitStatus = async () => status;
+    await t.pass();
+    assert.deepEqual(t.acted, []);
+    assert.equal((await t.list()).threads[0]!.decision, "flag");
+  });
+}
+
 test("archive-done turned off during the final checkout read stops the archive", async () => {
   const t = await lifecycleSetup([{ id: "thr_done", title: "1: finished" }], { settings: ACT });
   const issue = t.issue("TEAM-1", "state-done");
-  t.sdk.stub("environments.status", async () => {
+  t.state.gitStatus = async () => {
     if (issue.comments.length > 0) await t.harness.behavior.setSettings({ lifecycleActions: "compact" });
     return structuredClone(CLEAN_ENV);
-  });
+  };
   await t.pass();
   assert.deepEqual(t.acted, []);
 });

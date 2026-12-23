@@ -400,7 +400,8 @@ test("a signature that is not a bb thread id gets no delivery", async () => {
 });
 
 test("a new bb question is announced once, beside new Linear blocks", async () => {
-  const { harness, linear, refresh, claim } = await setup();
+  // Notices sort by time, then id. A minute apart, the two cannot share a millisecond and fall back to their ids.
+  const { harness, linear, refresh, claim } = await setup({ now: () => Date.now() + 60_000 });
   linear.post(linear.addIssue("TEAM-1", ["checkin"]), "q1", QUESTIONS);
   await refresh();
   const id = await askId(harness, ["--question", "Ship it?\nDetails follow."]);

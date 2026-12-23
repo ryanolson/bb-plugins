@@ -133,7 +133,7 @@ The page's Hosts tab and `bb sgc hosts` show, for each host: its name and id, co
 - A waiting turn is a thread with a queued row that the `concurrency-limit` plugin holds. Its wait counts from when its oldest held row was queued. A row that first waited behind its own thread's turn counts from then, so the wait can read longer than the hold.
 - When another plugin's wait comes first on a row, bb names only that plugin, and the row does not count.
 - A thread on no host that bb lists, such as a new thread before its workspace, shows on a `(no host)` row.
-- The limits come from the concurrency-limit plugin's `getConfiguration` RPC, the same read that `bb concurrency-limit status --json` prints. It is the only RPC the plugin calls. When it fails, the counts still show without limits, and `bb sgc hosts` exits 1.
+- The limits come from the concurrency-limit plugin's `getConfiguration` RPC, the same read that `bb concurrency-limit status --json` prints. The plugin calls two more RPCs, `status` and `branches` of `bb--git`, for the Threads tab. When it fails, the counts still show without limits, and `bb sgc hosts` exits 1.
 - The tab reads bb when the page opens, and every 30 seconds while the tab is open. Its count is the waiting turns, and its dot means the limits could not be read.
 - `bb sgc hosts --digest` prints only the flags for the steward: the global limit when it is reached, the hosts at their limit, and the hosts with waiting turns and the oldest wait.
 
