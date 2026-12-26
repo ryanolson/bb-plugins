@@ -7,6 +7,7 @@ Keep a Claude Code or Codex thread running when one account hits its limit. The 
 - Drag handles (or Space and arrow keys) set the account order within each provider in settings, as does `bb pool account reorder <claude|codex> <id>...`.
 - Live limit windows per account and model family in settings, and the same numbers from `bb pool status`.
 - A routing switch per provider and a bypass per thread, so one thread can go straight to its own credentials.
+- Tokens counted per account, model and day, an estimated spend, and a weekly cap per account in US dollars. A capped account takes no requests until the week ends. The sidebar footer shows spend, caps and limits.
 
 ## How it works
 
@@ -18,7 +19,7 @@ The pool uses HTTP/1.1 and honors standard proxy environment variables. Connecti
 
 ## Nested bb servers
 
-A bb server started inside another bb server's thread detects the parent's pooler and enables this plugin. Choose in settings or with `bb pool parent`:
+A bb server started inside another bb server's thread detects the parent's pooler and enables the built-in Account Pooler, which works with this plugin as the parent. Choose in settings or with `bb pool parent`:
 
 - **proxy** (default): keep a local hub with its own machine tokens and forward pooled traffic to the parent, so the parent's token never reaches this server's agents. Routing is contributed only for providers the parent can serve.
 - **isolate**: neutralise the inherited routing and use this instance's own accounts, or each provider's own credentials.
@@ -33,7 +34,7 @@ Experimental: routing, storage, and CLI may change.
 
 ## For agents
 
-`bb pool account add|login|list|remove|enable|disable|priority|reorder`, `bb pool status`, `bb pool routing <claude|codex> [--off]`, `bb pool config`, `bb pool config set`, `bb pool parent [proxy|isolate]`, `bb pool token rotate`, and `bb pool bypass <thread-id>`. Every command takes `--json` and `--help`; `bb pool --help` lists the commands and `bb pool <command> --help` prints its arguments, options, and rules.
+`bb pool account add|login|list|remove|enable|disable|priority|reorder`, `bb pool status`, `bb pool routing <claude|codex> [--off]`, `bb pool config`, `bb pool config set`, `bb pool parent [proxy|isolate]`, `bb pool caps`, `bb pool caps set`, `bb pool caps config`, `bb pool spend`, `bb pool token rotate`, and `bb pool bypass <thread-id>`. Every command takes `--json` and `--help`; `bb pool --help` lists the commands and `bb pool <command> --help` prints its arguments, options, and rules.
 
 ## Automatic retries
 

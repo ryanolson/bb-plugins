@@ -1,5 +1,6 @@
 import {
   experimental_ProviderIcon as ProviderIcon,
+  experimental_useProviders as useProviders,
   useBbNavigate,
   type ExperimentalSidebarFooterDisclosureProps,
 } from "@get-bb/plugin-sdk/app";
@@ -35,6 +36,8 @@ function stateLabel(account: AccountSpend): string | null {
 }
 
 function AccountRow({ account }: { account: AccountSpend }) {
+  const { providers } = useProviders();
+  const providerId = account.provider === "claude" ? "claude-code" : "codex";
   const state = stateLabel(account);
   const limits = account.limits.map(limitLabel).filter((item) => item !== null);
   return (
@@ -42,9 +45,9 @@ function AccountRow({ account }: { account: AccountSpend }) {
       <div className="flex items-center gap-1.5 text-2xs">
         <ProviderIcon
           providerKind="agent"
-          provider={{
-            id: account.provider === "claude" ? "claude-code" : "codex",
-          }}
+          provider={
+            providers.find(({ id }) => id === providerId) ?? { id: providerId }
+          }
           fallback="Bot"
           className="size-3 shrink-0"
         />

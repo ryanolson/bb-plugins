@@ -1,0 +1,86 @@
+# Cut over from the built-in pooler, and back
+
+Both poolers can run at the same time. Each has its own accounts, sign-ins, and routing switches. The cutover turns routing off in one and on in the other. bb reads the route at the start of every turn, so a running turn finishes on the old route and the next turn uses the new one.
+
+**Do not remove the built-in plugin.** Its accounts and sign-ins are the way back.
+
+`bb pool` belongs to the built-in while both are enabled. The commands below name the plugin instead: `bb plugin run account-pool` is the built-in, and `bb plugin run account-pool-caps` is the fork.
+
+## Prepare
+
+No session is affected until the cutover, if step 2 comes before step 3.
+
+1. Install the fork:
+
+   ```sh
+   bb plugin install git:https://github.com/ryanolson/bb-plugins.git --subdirectory account-pool-caps
+   ```
+
+2. Turn off its routing at once. Routing starts on, so the fork would take traffic as soon as it has an account.
+
+   ```sh
+   bb plugin run account-pool-caps routing claude --off
+   bb plugin run account-pool-caps routing codex --off
+   ```
+
+3. Sign in each account, in **Settings > Account Pooler with weekly caps** or with `bb plugin run account-pool-caps account add --provider <claude|codex> --login`. Each sign-in is a separate login, so the built-in keeps its own.
+4. Put the accounts in the same order as in the built-in: `bb plugin run account-pool account list`, then `bb plugin run account-pool-caps account reorder <claude|codex> <id>...`. Copy the settings that differ from the defaults: `bb plugin run account-pool config`, then `bb plugin run account-pool-caps config set <key> <value>`.
+5. Set the caps: `bb plugin run account-pool-caps caps set <id> --usd <amount>`. Check them with `bb plugin run account-pool-caps caps`.
+6. Check that every account is `ready`: `bb plugin run account-pool-caps status`.
+
+## Cut over
+
+Do one provider first. Start with the one that has fewer running threads. The example uses Codex.
+
+1. Switch the route:
+
+   ```sh
+   bb plugin run account-pool-caps routing codex && bb plugin run account-pool routing codex --off
+   ```
+
+   Keep this order, so that one route is always on. While both are on, bb uses the plugin that loaded first and logs "Plugin provider environment conflict".
+2. Start a new thread on that provider and send one message. `bb plugin run account-pool-caps spend` must show the request.
+3. Send a message in an existing thread. It must answer.
+4. Do the same for Claude.
+
+What to expect:
+
+- The first turn of each conversation after the switch is slower and costs more. The fork has no pins yet, so a conversation can land on another account, where nothing is cached.
+- On that other account, the API drops the thinking blocks of recent Claude models. The request succeeds without that reasoning.
+- Claude Code can refuse to continue a conversation from another organization with a 403. If that happens, start a new thread, or roll back. The built-in has the same risk when it changes accounts.
+- `bb harness` has no pool route from the switch until the built-in is disabled, because it asks only the first pooler.
+
+## Disable the built-in
+
+A turn sends many requests on the route it started with, so wait for the turns, not only for the requests.
+
+1. Wait until every thread that was running at the switch has ended its turn: `bb thread list --json`.
+2. Check that `bb plugin run account-pool status --json` shows `"inFlight": 0` and that `lastUsedAt` of its accounts no longer changes.
+3. Restart nested bb servers that were started from a thread before the switch. They keep the old route until then.
+4. Run `bb plugin disable account-pool`. From now on `bb pool` is the fork's command. The provider-usage plugin that runs `bb pool status --json` then reads the fork.
+
+If a turn still used the old route, it fails with a connection error. Send the message again.
+
+## Roll back
+
+This works at any time, and takes effect at the next turn.
+
+1. If the built-in is disabled, run `bb plugin enable account-pool`.
+2. Switch the routes back:
+
+   ```sh
+   bb plugin run account-pool routing claude && bb plugin run account-pool-caps routing claude --off
+   bb plugin run account-pool routing codex && bb plugin run account-pool-caps routing codex --off
+   ```
+
+3. Wait for the running turns as above, then run `bb plugin disable account-pool-caps`. Its accounts and recorded tokens stay for the next try.
+
+If a built-in account shows an error, renew it with `bb plugin run account-pool account login <id>`.
+
+## Keep one thread working
+
+`bb plugin run account-pool bypass <thread-id>` or `bb plugin run account-pool-caps bypass <thread-id>`, for the pooler that has the routing, sends one thread to the login of its machine. That login must exist: `status` lists the threads on machines without a Claude login. `--off` ends the bypass.
+
+## When every account of a provider is capped
+
+Its requests fail with a quota error until the week ends. Provider Retry waits for that time. To continue earlier, raise a cap with `bb pool caps set <id> --usd <amount>` or remove it with `--off`. It takes effect at the next request.

@@ -1,8 +1,6 @@
-The builtin Account Pooler plugin is disabled by default. Enable it, add Claude
-or Codex credentials, and inspect its proxy routes and account quota with:
+This plugin replaces the builtin Account Pooler. Add Claude or Codex credentials, and inspect its proxy routes and account quota with:
 
 ```sh
-bb plugin enable account-pool-caps
 bb pool account add --provider claude --login [--label <text>] [--priority <n>]
 printf '%s\n' "$CLAUDE_AUTH_CODE" | bb pool account login-complete --session <id> --code-stdin
 bb pool account add --provider codex --login [--label <text>] [--priority <n>]
@@ -22,6 +20,10 @@ bb pool routing <claude|codex> [--off]
 bb pool config
 bb pool config set <anthropicUpstreamBaseUrl|codexUpstreamBaseUrl|switchThreshold|accountSelection|parentMode> <value>
 bb pool parent [proxy|isolate]
+bb pool caps [--json]
+bb pool caps set <id> --usd <amount> | --off
+bb pool caps config [--time-zone <zone>] [--week-starts-on <day>] [--pinned-conversations <move|finish>]
+bb pool spend [--weeks <n>] [--json]
 bb pool token rotate --machine <id-or-name>
 bb pool bypass <thread-id> [--off]
 ```
