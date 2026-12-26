@@ -4,10 +4,10 @@ import { cn } from "@/lib/utils";
 import {
   CAPS_CHANGED,
   spendReportMethod,
-  spendRpcContract,
   type AccountSpend,
   type SpendReport,
 } from "./contract.js";
+import type { spendRpcContract } from "./rpc.js";
 
 /** Spend changes with every response, which publishes nothing on its own. */
 const REFRESH_INTERVAL_MS = 30_000;

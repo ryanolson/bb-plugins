@@ -10,7 +10,7 @@ Both poolers can run at the same time. Each has its own accounts, sign-ins, and 
 
 No session is affected until the cutover, if step 2 comes before step 3.
 
-1. Install the fork:
+1. Install the fork from `main`, after its pull request is merged:
 
    ```sh
    bb plugin install git:https://github.com/ryanolson/bb-plugins.git --subdirectory account-pool-caps
@@ -41,7 +41,7 @@ Do one provider first. Start with the one that has fewer running threads. The ex
    ```
 
    Keep this order, so that one route is always on. While both are on, bb uses the plugin that loaded first and logs "Plugin provider environment conflict".
-2. Start a new thread on that provider and send one message. `bb plugin run account-pool-caps spend` must show the request.
+2. Start a new thread on that provider and send one message. `bb plugin run account-pool-caps spend` must then show that model with tokens above 0, and `bb plugin run account-pool-caps caps` must show no note about a missing final usage. If the model is `unmetered` or the tokens are 0, the caps cannot work: roll back.
 3. Send a message in an existing thread. It must answer.
 4. Do the same for Claude.
 

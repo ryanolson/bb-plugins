@@ -210,7 +210,10 @@ describe("meterResponse", () => {
     const response = streamOf([encoder.encode(sse([OPENAI_COMPLETED]))]);
     response.headers.delete("content-type");
     const { seen } = await meter(response, "openai-responses");
-    expect(seen[0]).toMatchObject({ complete: true, entries: [{ output: 80 }] });
+    expect(seen[0]).toMatchObject({
+      complete: true,
+      entries: [{ output: 80 }],
+    });
   });
 
   it("reads events that carry no event name", async () => {

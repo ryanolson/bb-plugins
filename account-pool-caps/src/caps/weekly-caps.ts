@@ -5,9 +5,7 @@ import { ACCOUNT_POOL_ACCOUNTS_CHANGED } from "../realtime.js";
 import {
   CAPS_CHANGED,
   capsConfigSchema,
-  capsRpcContract,
   spendReportMethod,
-  spendRpcContract,
   type AccountSpend,
   type CapsConfig,
   type CapsPolicy,
@@ -15,6 +13,7 @@ import {
   type SpendReport,
 } from "./contract.js";
 import type { HubCaps } from "./hub-hooks.js";
+import { capsRpcContract, spendRpcContract } from "./rpc.js";
 import { SpendStore, type SpendRow } from "./spend-store.js";
 import {
   meterResponse,

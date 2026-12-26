@@ -8,7 +8,8 @@ import {
   SettingsSection,
 } from "@/components/ui/settings-section";
 import { ChoiceDropdownSetting } from "@/components/ui/settings-choice-dropdown";
-import type { AccountSpend, CapsPolicy, capsRpcContract } from "./contract.js";
+import type { AccountSpend, CapsPolicy } from "./contract.js";
+import type { capsRpcContract } from "./rpc.js";
 import {
   CapBar,
   errorText,

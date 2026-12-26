@@ -1,4 +1,3 @@
-import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { accountSummarySchema, providerSchema } from "../contracts.js";
 import { isTimeZone, WEEKDAYS } from "./week.js";
@@ -31,7 +30,7 @@ export type CapsConfig = z.infer<typeof capsConfigSchema>;
 export const capsPolicySchema = capsConfigSchema.omit({ weeklyCapsUsd: true });
 export type CapsPolicy = z.infer<typeof capsPolicySchema>;
 
-const policyInputSchema = z
+export const policyInputSchema = z
   .object({
     timeZone: capsConfigSchema.shape.timeZone.unwrap().optional(),
     weekStartsOn: z.enum(WEEKDAYS).optional(),
@@ -41,7 +40,7 @@ const policyInputSchema = z
 
 export type CapsPolicyInput = z.infer<typeof policyInputSchema>;
 
-const accountCapInputSchema = z
+export const accountCapInputSchema = z
   .object({
     accountId: z.string().uuid(),
     weeklyCapUsd: z.number().positive().nullable(),
@@ -96,12 +95,3 @@ export const spendReportSchema = z
   .strict();
 
 export type SpendReport = z.infer<typeof spendReportSchema>;
-
-export const spendRpcContract = defineRpcContract({
-  [spendReportMethod]: { input: z.null(), output: spendReportSchema },
-});
-
-export const capsRpcContract = defineRpcContract({
-  "caps.setAccount": { input: accountCapInputSchema, output: z.null() },
-  "caps.setPolicy": { input: policyInputSchema, output: capsPolicySchema },
-});

@@ -44,5 +44,5 @@ The caps keep their own table (`caps_usage`) and their own key (`weekly-caps`). 
 3. Rename the new uses of the id: `grep -rn '"account-pool"\|plugins/account-pool/http' src *.tsx`.
 4. If the patch changes `package.json`, change `workspace:*` specifiers to published versions. Then run `npm install --legacy-peer-deps`.
 5. If the patch adds `@/` imports, copy the files from `packages/plugin-registry/r/<item>.json` in the bb checkout. `scripts/check-plugin-forks.mjs` there shows the full procedure.
-6. Run `npm run typecheck`, `npm test`, and `bb plugin build .`.
+6. Run `npm run typecheck`, `npm test`, and `bb plugin build .`. Then build as a Git install does, in a second clone: `npm ci --omit=dev --legacy-peer-deps && bb plugin build .`. It fails when the UI imports a value from a file that uses `@get-bb/plugin-sdk`.
 7. Update the table at the top of this file.
