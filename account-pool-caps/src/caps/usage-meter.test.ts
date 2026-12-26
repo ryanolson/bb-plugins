@@ -206,6 +206,13 @@ describe("meterResponse", () => {
     ]);
   });
 
+  it("counts a stream whose response does not say that it is one", async () => {
+    const response = streamOf([encoder.encode(sse([OPENAI_COMPLETED]))]);
+    response.headers.delete("content-type");
+    const { seen } = await meter(response, "openai-responses");
+    expect(seen[0]).toMatchObject({ complete: true, entries: [{ output: 80 }] });
+  });
+
   it("reads events that carry no event name", async () => {
     const { seen } = await meter(
       streamOf([

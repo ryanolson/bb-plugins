@@ -265,8 +265,9 @@ class EventScanner {
   }
 }
 
-function isEventStream(headers: Headers): boolean {
-  return /^\s*text\/event-stream\b/iu.test(headers.get("content-type") ?? "");
+/** A reply is one JSON body only when it says so. Agents ask for streams. */
+function isJson(headers: Headers): boolean {
+  return /^\s*application\/json\b/iu.test(headers.get("content-type") ?? "");
 }
 
 /**
@@ -290,13 +291,13 @@ export function meterResponse(
       // The response is counted as incomplete unless later events have usage.
     }
   };
-  const scanner = isEventStream(response.headers)
-    ? new EventScanner(USAGE_EVENTS[format], (data) =>
+  const scanner = isJson(response.headers)
+    ? null
+    : new EventScanner(USAGE_EVENTS[format], (data) =>
         attempt(() => {
           if (usage.readEvent(data)) finish(true);
         }),
-      )
-    : null;
+      );
   const body: Uint8Array[] = [];
   let bodyBytes = 0;
   let finished = false;
