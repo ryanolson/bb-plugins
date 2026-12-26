@@ -45,6 +45,7 @@ import type {
 } from "./store.js";
 import { parentRequestHeaders, type ParentPool } from "./parent-pool.js";
 import { isHostUnreachableTransportError } from "./upstream-transport.js";
+import { NO_CAPS, type HubCaps } from "./caps/hub-hooks.js"; // [weekly-caps]
 
 const ROUTE = "/api/v1/plugins/account-pool-caps/http";
 const DEFAULT_REFRESH_URL = "https://platform.claude.com/v1/oauth/token";
@@ -92,6 +93,7 @@ const DROPPED_RESPONSE_HEADERS = new Set([
 ]);
 
 interface HubOptions {
+  caps: HubCaps; // [weekly-caps]
   accounts: AccountStore;
   quotas: QuotaStore;
   affinity: PoolAffinityStore;
@@ -539,7 +541,7 @@ export class AccountPoolHub {
       accepting: this.accepting,
       hosts: await this.options.hubTokens.list(),
       accounts: accounts.map((account) => {
-        const quota = this.options.quotas.get(account.id);
+        const quota = this.cappedQuota(account.id, now); // [weekly-caps]
         const { accountId: _accountId, ...quotaFields } = quota;
         return {
           ...account,
@@ -947,7 +949,14 @@ export class AccountPoolHub {
             this.transientFailures.delete(selected.account.id);
             selected.accept();
           }
-          return this.clientResponse(upstream);
+          return this.clientResponse({
+            ...upstream,
+            response: this.options.caps.meter(
+              selected.account,
+              request.url,
+              response,
+            ), // [weekly-caps]
+          });
         }
       }
       signal.throwIfAborted();
@@ -1095,6 +1104,7 @@ export class AccountPoolHub {
       threshold,
       now,
       isUnattempted,
+      this.pinnedAccount([affinityKey, parentAffinityKey], now), // [weekly-caps]
     );
     const pinnable = eligible === usable ? usable : accepted;
     const unattempted = eligible.filter(isUnattempted);
@@ -1232,12 +1242,13 @@ export class AccountPoolHub {
     threshold: number,
     now: number,
     isOpen: (candidate: { account: Account }) => boolean,
+    pinnedAccountId: string | null = null, // [weekly-caps]
   ) {
     const available = accounts
       .filter((account) => account.provider === provider && account.enabled)
       .map((account) => ({
         account,
-        quota: this.options.quotas.get(account.id),
+        quota: this.cappedQuota(account.id, now, account.id === pinnedAccountId), // [weekly-caps]
       }))
       .filter(
         ({ quota }) => quota.error === null && !isUsageRestricted(quota, now),
@@ -1266,6 +1277,28 @@ export class AccountPoolHub {
         ),
       ) ?? usable;
     return { available, usable, accepted, eligible };
+  }
+
+  // [weekly-caps] For decisions only. Storing it would make the cap permanent.
+  private cappedQuota(accountId: string, now: number, pinned = false) {
+    const quota = this.options.quotas.get(accountId);
+    return this.options.caps.restrict(quota, now, pinned);
+  }
+
+  // [weekly-caps] The account that select() keeps this conversation on.
+  private pinnedAccount(
+    affinityKeys: readonly (string | null)[],
+    now: number,
+  ): string | null {
+    for (const key of affinityKeys) {
+      const binding = key === null ? undefined : this.affinityBindings.get(key);
+      if (
+        binding !== undefined &&
+        now - binding.lastUsedAt < AFFINITY_IDLE_TTL_MS
+      )
+        return binding.accountId;
+    }
+    return null;
   }
 
   private coolingDown(accountId: string, now: number): boolean {
@@ -1658,13 +1691,18 @@ export class AccountPoolHub {
       }
       const exhausted =
         isQuotaExhausted(quota, family, now) && !hasExtraUsage(quota);
-      if (!exhausted) quotaExhausted = false;
+      const cappedUntil = this.options.caps.cappedUntil(account.id, now); // [weekly-caps]
+      if (!exhausted && cappedUntil === null) quotaExhausted = false; // [weekly-caps]
       const resetAt = exhausted ? blockingResetAt(quota, family, now) : now;
       if (resetAt === null) {
         unknown = true;
         continue;
       }
-      const availableAt = Math.max(resetAt, quota.heldUntil ?? 0);
+      const availableAt = Math.max(
+        resetAt,
+        quota.heldUntil ?? 0,
+        cappedUntil ?? 0, // [weekly-caps]
+      );
       if (availableAt <= now) {
         return { availability: { kind: "ready" }, quotaExhausted: false };
       }
@@ -1840,6 +1878,7 @@ export class AccountPoolHub {
 }
 
 export function createHub(options: {
+  caps?: HubCaps; // [weekly-caps]
   accounts: AccountStore;
   quotas: QuotaStore;
   affinity: PoolAffinityStore;
@@ -1877,6 +1916,7 @@ export function createHub(options: {
     ],
   ]);
   return new AccountPoolHub({
+    caps: options.caps ?? NO_CAPS, // [weekly-caps]
     accounts: options.accounts,
     quotas: options.quotas,
     affinity: options.affinity,

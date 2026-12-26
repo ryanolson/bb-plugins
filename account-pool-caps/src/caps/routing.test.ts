@@ -1,0 +1,404 @@
+import fs from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  accountSchema,
+  statusReportSchema,
+  type AccountSummary,
+} from "../contracts.js";
+import { retryAvailabilityMethod } from "../retry-contract.js";
+import { createAccountPoolPlugin } from "../server.js";
+import { AccountStore } from "../store.js";
+import { spendReportMethod, spendReportSchema } from "./contract.js";
+import { WEEKLY_CAP_REASON, WeeklyCaps } from "./weekly-caps.js";
+
+const NOW = Date.parse("2026-12-26T18:00:00Z");
+const WEEK_END = Date.parse("2026-12-28T07:00:00Z");
+const OPUS_OUTPUT_USD = 20;
+
+const cleanups: (() => Promise<void>)[] = [];
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()?.();
+});
+
+/** A Claude reply that costs `usd` at Opus 5.6 output prices. */
+function claudeReply(usd: number): Response {
+  const usage = {
+    input_tokens: 0,
+    output_tokens: (usd / OPUS_OUTPUT_USD) * 1_000_000,
+  };
+  return new Response(
+    [
+      `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { model: "claude-opus-5-6", usage: { input_tokens: 0, output_tokens: 1 } } })}\n\n`,
+      `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", usage })}\n\n`,
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ].join(""),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+async function createPool(options: {
+  reply?: (key: string, url: string) => Response;
+  accounts?: number;
+}) {
+  const reply = options.reply ?? (() => claudeReply(1));
+  let time = NOW;
+  const served: string[] = [];
+  const dataDir = await fs.mkdtemp(path.join(tmpdir(), "bb-caps-"));
+  const host = createFakePluginHost({
+    pluginId: "account-pool-caps",
+    dataDir,
+    sdk: {
+      hosts: { list: async () => [{ id: "host-one", name: "One" }] },
+      system: { providerStates: async () => ({ providers: [] }) },
+      plugins: { list: async () => ({ plugins: [] }) },
+      threads: {
+        events: {
+          list: async () => [
+            {
+              data: {
+                requestId: "creq_one",
+                execution: { model: "claude-opus-5-6" },
+              },
+            },
+          ],
+        },
+      },
+    },
+  });
+  const { behavior } = host.harness;
+  await createAccountPoolPlugin({
+    env: {},
+    now: () => time,
+    usageUrl: "https://usage.example/claude",
+    codexUsageUrl: "https://usage.example/codex",
+    fetch: async (input, init) => {
+      const url = String(input);
+      if (url.startsWith("https://usage.example/")) return Response.json({});
+      const headers = new Headers(init?.headers);
+      const key =
+        headers.get("x-api-key") ??
+        headers.get("authorization")?.replace("Bearer ", "") ??
+        "";
+      served.push(key);
+      return reply(key, url);
+    },
+  })(host.bb);
+  const ids: string[] = [];
+  for (let index = 1; index <= (options.accounts ?? 2); index += 1)
+    ids.push(
+      accountSchema.parse(
+        await behavior.callRpc("account.add", {
+          provider: "claude",
+          apiKey: `key-${index}`,
+          label: `Account ${index}`,
+          priority: index * 100,
+        }),
+      ).id,
+    );
+  const service = behavior.runService("hub");
+  cleanups.push(async () => {
+    service.controller.abort();
+    await service.done;
+    await host.harness.lifecycle.dispose();
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+  const tokenFor = async (provider: string, name: string) => {
+    const entries = await behavior.resolveProviderEnv(provider, {
+      threadId: "thread-one",
+      projectId: "project-one",
+      hostId: "host-one",
+    });
+    return String(entries.find((entry) => entry.name === name)?.value);
+  };
+  const token = await tokenFor("claude-code", "ANTHROPIC_AUTH_TOKEN");
+  const status = async () =>
+    statusReportSchema.parse(
+      JSON.parse((await behavior.runCli(["status", "--json"])).stdout),
+    );
+  await vi.waitFor(async () => expect((await status()).accepting).toBe(true));
+  return {
+    host,
+    ids,
+    served,
+    status,
+    tokenFor,
+    advanceTo: (next: number) => {
+      time = next;
+    },
+    account: async (id: string): Promise<AccountSummary> => {
+      const found = (await status()).accounts.find((item) => item.id === id);
+      if (found === undefined) throw new Error(`No account ${id}`);
+      return found;
+    },
+    ask: (session: string, route = "/v1/messages") =>
+      behavior.fetchHttp("POST", route, {
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "claude-opus-5-6",
+          metadata: { user_id: JSON.stringify({ session_id: session }) },
+        }),
+      }),
+    cli: async (...args: string[]) => {
+      const result = await behavior.runCli(args);
+      expect(result.stderr ?? "").toBe("");
+      expect(result.exitCode).toBe(0);
+      return result.stdout;
+    },
+    setCap: (id: string, weeklyCapUsd: number | null) =>
+      behavior.callRpc("caps.setAccount", { accountId: id, weeklyCapUsd }),
+    report: async () =>
+      spendReportSchema.parse(await behavior.callRpc(spendReportMethod, null)),
+    retry: () =>
+      behavior.callRpc(retryAvailabilityMethod, {
+        threadId: "thread-one",
+        requestId: "creq_one",
+      }),
+  };
+}
+
+async function finish(response: Response): Promise<void> {
+  expect(response.status).toBe(200);
+  await response.text();
+}
+
+describe("weekly caps in the hub", () => {
+  it("counts spend and leaves routing alone without a cap", async () => {
+    const pool = await createPool({ reply: () => claudeReply(500) });
+    await finish(await pool.ask("a"));
+    await finish(await pool.ask("a"));
+    await finish(await pool.ask("b"));
+    expect(pool.served).toEqual(["key-1", "key-1", "key-1"]);
+    const [first, second] = (await pool.report()).accounts;
+    expect(first).toMatchObject({
+      spentUsd: 1_500,
+      requests: 3,
+      incompleteRequests: 0,
+      weeklyCapUsd: null,
+      cappedUntil: null,
+    });
+    expect(second).toMatchObject({ spentUsd: 0, requests: 0 });
+  });
+
+  it("moves new and pinned conversations to the next account at the cap", async () => {
+    const pool = await createPool({ accounts: 3 });
+    await pool.setCap(pool.ids[0]!, 2);
+    await finish(await pool.ask("a"));
+    await finish(await pool.ask("a"));
+    expect(pool.served).toEqual(["key-1", "key-1"]);
+    await finish(await pool.ask("a"));
+    await finish(await pool.ask("b"));
+    expect(pool.served.slice(2)).toEqual(["key-2", "key-2"]);
+    expect(await pool.account(pool.ids[0]!)).toMatchObject({
+      status: "exhausted",
+      usageRestriction: { reason: WEEKLY_CAP_REASON, resetAt: WEEK_END },
+    });
+    expect((await pool.status()).accounts.map(({ id }) => id)).toEqual(
+      pool.ids,
+    );
+  });
+
+  it("releases an account as soon as its cap is raised", async () => {
+    const pool = await createPool({ accounts: 1 });
+    await pool.setCap(pool.ids[0]!, 1);
+    await finish(await pool.ask("a"));
+    expect((await pool.ask("a")).status).toBe(429);
+    // These store the account's quota again, which must not keep the cap.
+    await pool.host.harness.behavior.callRpc("account.refreshUsage", {
+      accountId: pool.ids[0]!,
+    });
+    await pool.host.harness.behavior.callRpc("account.enable", {
+      id: pool.ids[0]!,
+    });
+    await pool.setCap(pool.ids[0]!, 5);
+    await finish(await pool.ask("a"));
+    expect((await pool.account(pool.ids[0]!)).usageRestriction).toBeNull();
+  });
+
+  it("refuses with the week's end when every account is capped, then recovers", async () => {
+    const pool = await createPool({});
+    for (const id of pool.ids) await pool.setCap(id, 1);
+    await finish(await pool.ask("a"));
+    await finish(await pool.ask("a"));
+    const refused = await pool.ask("a");
+    expect(refused.status).toBe(429);
+    expect(Number(refused.headers.get("retry-after"))).toBe(
+      (WEEK_END - NOW) / 1_000,
+    );
+    expect(await refused.text()).toContain(new Date(WEEK_END).toISOString());
+    expect(await pool.retry()).toEqual({ kind: "blocked", retryAt: WEEK_END });
+    expect(pool.served).toHaveLength(2);
+
+    pool.advanceTo(WEEK_END);
+    expect(await pool.retry()).toEqual({ kind: "ready" });
+    await finish(await pool.ask("a"));
+    expect((await pool.report()).accounts.map((item) => item.spentUsd)).toEqual(
+      [0, 1],
+    );
+  });
+
+  it("keeps pinned conversations on a capped account under `finish`", async () => {
+    const pool = await createPool({});
+    await pool.cli("caps", "config", "--pinned-conversations", "finish");
+    await pool.setCap(pool.ids[0]!, 1);
+    await finish(await pool.ask("a"));
+    await finish(await pool.ask("b"));
+    await finish(await pool.ask("a"));
+    expect(pool.served).toEqual(["key-1", "key-2", "key-1"]);
+  });
+
+  it("ends that stay once the conversation was idle past the pin lifetime", async () => {
+    const pool = await createPool({});
+    await pool.cli("caps", "config", "--pinned-conversations", "finish");
+    await pool.setCap(pool.ids[0]!, 1);
+    await finish(await pool.ask("a"));
+    pool.advanceTo(NOW + 66 * 60 * 1_000);
+    await finish(await pool.ask("a"));
+    expect(pool.served).toEqual(["key-1", "key-2"]);
+  });
+
+  it("does not count token counting or failed requests", async () => {
+    const pool = await createPool({
+      accounts: 1,
+      reply: (_key, url) =>
+        url.includes("count_tokens")
+          ? Response.json({ input_tokens: 9_000 })
+          : new Response("bad request", { status: 400 }),
+    });
+    await finish(await pool.ask("a", "/v1/messages/count_tokens"));
+    const refused = await pool.ask("a");
+    expect(refused.status).toBe(400);
+    await refused.text();
+    expect((await pool.report()).accounts[0]).toMatchObject({ requests: 0 });
+  });
+
+  it("still answers when the count cannot be stored", async () => {
+    const pool = await createPool({ accounts: 1 });
+    pool.host.bb.storage.database().exec("DROP TABLE caps_usage");
+    const response = await pool.ask("a");
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("message_stop");
+  });
+
+  it("counts Codex responses, and refuses at the cap as a Codex usage limit", async () => {
+    const pool = await createPool({
+      accounts: 1,
+      reply: () =>
+        new Response(
+          `event: response.completed\ndata: ${JSON.stringify({
+            type: "response.completed",
+            response: {
+              model: "gpt-9-new",
+              usage: { input_tokens: 0, output_tokens: 100_000 },
+            },
+          })}\n\n`,
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+    });
+    const store = new AccountStore(
+      pool.host.bb.storage.kv,
+      path.join(pool.host.bb.storage.experimental_directory(), "accounts"),
+    );
+    const { id } = await store.add(
+      {
+        provider: "codex",
+        kind: "oauth",
+        label: "Codex",
+        email: null,
+        accountUuid: null,
+        codexAccountId: "workspace",
+        subscriptionType: null,
+        rateLimitTier: null,
+        enabled: true,
+        priority: 100,
+      },
+      {
+        kind: "oauth",
+        accessToken: "codex-access",
+        refreshToken: "codex-refresh",
+        expiresAt: NOW + 24 * 60 * 60 * 1_000,
+      },
+    );
+    await pool.host.harness.behavior.callRpc("account.enable", { id });
+    const token = await pool.tokenFor("codex", "CODEX_POOL_AUTH_TOKEN");
+    const askCodex = () =>
+      pool.host.harness.behavior.fetchHttp("POST", "/v1/responses", {
+        headers: { authorization: `Bearer ${token}` },
+        body: JSON.stringify({ model: "gpt-9-new" }),
+      });
+    await finish(await askCodex());
+    expect(
+      (await pool.report()).accounts.find((item) => item.accountId === id),
+    ).toMatchObject({
+      spentUsd: 5,
+      requests: 1,
+      unpricedModels: ["gpt-9-new"],
+    });
+    await pool.setCap(id, 5);
+    const refused = await askCodex();
+    expect(refused.status).toBe(429);
+    expect(await refused.json()).toMatchObject({
+      error: { type: "usage_limit_reached", resets_at: WEEK_END / 1_000 },
+    });
+  });
+});
+
+describe("bb pool caps", () => {
+  it("sets, shows and removes a cap, and lists recorded tokens", async () => {
+    const pool = await createPool({ accounts: 1 });
+    const [id] = pool.ids;
+    await finish(await pool.ask("a"));
+    expect(await pool.cli("caps", "set", id!, "--usd", "12.50")).toContain(
+      "$1.00\t$12.50",
+    );
+    expect(await pool.cli("spend")).toContain(
+      "2026-12-26\tAccount 1\tclaude-opus-5-6\tstandard\t0\t0\t0\t50000\t1\t$1.00",
+    );
+    expect(await pool.cli("caps", "set", id!, "--off")).toContain("$1.00\t-");
+    pool.advanceTo(WEEK_END);
+    expect(await pool.cli("spend")).toContain("No usage recorded.");
+    expect(await pool.cli("spend", "--weeks", "2")).toContain("2026-12-26");
+  });
+
+  it("changes the week, and keeps the change after a restart", async () => {
+    const pool = await createPool({ accounts: 1 });
+    const report = await pool.cli(
+      ...["caps", "config", "--time-zone", "UTC"],
+      ...["--week-starts-on", "sunday", "--json"],
+    );
+    expect(spendReportSchema.parse(JSON.parse(report))).toMatchObject({
+      weekEndsAt: Date.parse("2026-12-27T00:00:00Z"),
+      policy: { timeZone: "UTC", weekStartsOn: "sunday" },
+    });
+    const { bb } = pool.host;
+    const restarted = await WeeklyCaps.create(bb, bb.storage.database(), () =>
+      Date.now(),
+    );
+    expect(restarted.policy()).toEqual({
+      timeZone: "UTC",
+      weekStartsOn: "sunday",
+      pinnedConversations: "move",
+    });
+  });
+
+  it.each([
+    [["caps", "set", "11111111-1111-4111-8111-111111111111", "--usd", "5"]],
+    [["caps", "set", "ID", "--usd", "0"]],
+    [["caps", "set", "ID", "--usd", "lots"]],
+    [["caps", "set", "ID"]],
+    [["caps", "config", "--time-zone", "Mars/Base"]],
+    [["caps", "config"]],
+  ])("refuses %j", async (args) => {
+    const pool = await createPool({ accounts: 1 });
+    const result = await pool.host.harness.behavior.runCli(
+      args.map((arg) => (arg === "ID" ? pool.ids[0]! : arg)),
+    );
+    expect(result.exitCode).not.toBe(0);
+    expect((await pool.report()).accounts[0]?.weeklyCapUsd).toBeNull();
+  });
+});

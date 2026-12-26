@@ -35,6 +35,8 @@ import {
 import type { PoolOperations } from "./operations.js";
 import type { ClaudeOAuthLogin } from "./oauth-login.js";
 import type { CodexDeviceLogin } from "./codex-device-login.js";
+import { capsCommands } from "./caps/cli.js"; // [weekly-caps]
+import type { WeeklyCaps } from "./caps/weekly-caps.js"; // [weekly-caps]
 
 const DESCRIPTION = [
   "accountSelection decides where new conversations and failovers go. stay (the default) keeps the current account until it nears the switch threshold or fails, then moves down the list in priority order and does not go back when earlier accounts recover. first always starts on the first eligible account in priority order. spread starts on the eligible account with the fewest conversations from the last hour, then the most weekly quota left relative to the time until it resets. expiring-first starts on the eligible account whose longest limit window resets soonest; unknown resets sort last. Ties keep the list order. Except with stay, an account that just failed with a server error or connection failure goes last for one minute. Active marks the account new conversations start on; with spread, every account they are spread across.",
@@ -244,6 +246,7 @@ export function registerPoolCli(
   login: ClaudeOAuthLogin,
   codexLogin: CodexDeviceLogin,
   config: AccountPoolConfigController,
+  caps: WeeklyCaps, // [weekly-caps]
 ): void {
   async function startLogin(
     provider: PoolProvider,
@@ -291,6 +294,7 @@ export function registerPoolCli(
         "Manage Claude and Codex accounts and inspect the Account Pooler hub",
       description: DESCRIPTION,
       commands: {
+        ...capsCommands(caps, () => operations.list()), // [weekly-caps]
         "account add": cliCommand({
           summary:
             "Sign in to a Claude or Codex account, or add an Anthropic API key",

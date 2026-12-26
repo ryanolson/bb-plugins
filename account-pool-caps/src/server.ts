@@ -54,6 +54,7 @@ import {
   QuotaStore,
   RoutingStore,
 } from "./store.js";
+import { WeeklyCaps } from "./caps/weekly-caps.js"; // [weekly-caps]
 
 export interface AccountPoolPluginOptions {
   fetch?: typeof fetch;
@@ -170,7 +171,9 @@ export function createAccountPoolPlugin(
     const transport =
       options.fetch === undefined ? createUpstreamTransport() : null;
     const upstreamFetch = options.fetch ?? transport?.fetch;
+    const caps = await WeeklyCaps.create(bb, db, now); // [weekly-caps]
     const hub = createHub({
+      caps, // [weekly-caps]
       accounts,
       quotas,
       affinity: new PoolAffinityStore(db),
@@ -307,7 +310,8 @@ export function createAccountPoolPlugin(
       accountPoolRpcContract,
       createRpcHandlers(operations, login, codexLogin, config),
     );
-    registerPoolCli(bb, operations, login, codexLogin, config);
+    registerPoolCli(bb, operations, login, codexLogin, config, caps); // [weekly-caps]
+    caps.registerRpc(() => operations.list()); // [weekly-caps]
     const canServe = async (provider: PoolProvider): Promise<boolean> => {
       if (!(await operations.isRoutingEnabled(provider))) return false;
       if (proxyingParent() !== null && availability !== null) {
