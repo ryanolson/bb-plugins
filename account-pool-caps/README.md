@@ -8,7 +8,7 @@ To replace a running built-in pooler, follow [RUNBOOK.md](RUNBOOK.md). Do not in
 
 New conversations and failovers go through ordered stages, per provider. A stage is a list of accounts and a percentage. The pooler takes the first account, stage by stage, that is below the percentage of its stage.
 
-As soon as one account of a provider has a weekly cap, that provider gets these stages:
+As soon as one account of a provider has a weekly cap, that provider gets these stages. A cap on a subscription moves it to stages 1 and 3 as well, so save your own stages first if you want it elsewhere.
 
 1. Accounts with a cap, until 90% of the cap.
 2. The other accounts, until 75% of any provider limit window.

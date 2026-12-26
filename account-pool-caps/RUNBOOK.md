@@ -34,20 +34,33 @@ No session is affected until the cutover, if step 2 comes before step 3.
 
 Do one provider first. Start with the one that has fewer running threads. The example uses Codex.
 
-1. Switch the route:
+The fork does not know which account a running conversation uses, so it routes each one as new. The default stages would send them all to the enterprise account, which is another organization. Steps 1 and 4 prevent that.
+
+1. Put the account that the built-in uses now first. `bb plugin run account-pool status` shows it as active. Use the fork's ids:
+
+   ```sh
+   bb plugin run account-pool-caps caps stages codex <active-id> <enterprise-id>
+   ```
+
+2. Switch the route:
 
    ```sh
    bb plugin run account-pool-caps routing codex && bb plugin run account-pool routing codex --off
    ```
 
    Keep this order, so that one route is always on. While both are on, bb uses the plugin that loaded first and logs "Plugin provider environment conflict".
-2. Start a new thread on that provider and send one message. `bb plugin run account-pool-caps spend` must then show that model with tokens above 0, and `bb plugin run account-pool-caps caps` must show no note about a missing final usage. If the model is `unmetered` or the tokens are 0, the caps cannot work: roll back.
-3. Send a message in an existing thread. It must answer.
-4. Do the same for Claude.
+3. Start a new thread on that provider and send one message. `bb plugin run account-pool-caps spend` must then show that model with tokens above 0, and `bb plugin run account-pool-caps caps` must show no note about a missing final usage. If the model is `unmetered` or the tokens are 0, the caps cannot work: roll back.
+4. Send a message in each thread that must keep its account, and wait for the answer. That pins it. Then turn on the default stages:
+
+   ```sh
+   bb plugin run account-pool-caps caps stages codex --default
+   ```
+
+5. Do the same for Claude.
 
 What to expect:
 
-- The first turn of each conversation after the switch is slower and costs more. The fork has no pins yet, so a conversation can land on another account, where nothing is cached.
+- A pin ends after 65 idle minutes. A conversation that was idle longer, or that sent nothing in step 4, follows the stages at its next message and can land on another account. That turn is slower and costs more, because nothing is cached there. The same happens later, for example when the week starts again and new conversations go back to the enterprise account.
 - On that other account, the API drops the thinking blocks of recent Claude models. The request succeeds without that reasoning.
 - Claude Code can refuse to continue a conversation from another organization with a 403. If that happens, start a new thread, or roll back. The built-in has the same risk when it changes accounts.
 - `bb harness` has no pool route from the switch until the built-in is disabled, because it asks only the first pooler.

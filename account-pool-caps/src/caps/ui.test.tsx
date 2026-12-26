@@ -306,6 +306,25 @@ describe("weekly caps settings", () => {
     ]);
   });
 
+  it("takes no other input while a bump is being saved", async () => {
+    let finishSave = () => {};
+    const { view, press } = await renderSettings({
+      rpc: {
+        "caps.bump": () =>
+          new Promise<null>((resolve) => {
+            finishSave = () => resolve(null);
+          }),
+      },
+    });
+    press("Bump the cap of First");
+    const amount = view.getByLabelText("Bump for First in US dollars");
+    fireEvent.change(amount, { target: { value: "10" } });
+    press("Add bump");
+    await waitFor(() => expect(amount.matches(":disabled")).toBe(true));
+    await act(async () => finishSave());
+    await waitFor(() => expect(amount.isConnected).toBe(false));
+  });
+
   it("changes the percentage, the order and the accounts of the stages", async () => {
     const { calls, type, press } = await renderSettings();
     const saved = async (count: number) => {

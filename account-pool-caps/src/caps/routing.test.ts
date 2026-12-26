@@ -531,6 +531,18 @@ describe("stages", () => {
     expect(pool.served).toEqual(["key-1", "key-2", "key-1"]);
   });
 
+  it("keeps conversations pinned under earlier stages, as the cutover needs", async () => {
+    const pool = await createPool({});
+    const [enterprise, current] = pool.ids;
+    await pool.setCap(enterprise!, 10);
+    await pool.cli("caps", "stages", "claude", current!, enterprise!);
+    await finish(await pool.ask("running"));
+    await pool.cli("caps", "stages", "claude", "--default");
+    await finish(await pool.ask("running"));
+    await finish(await pool.ask("new"));
+    expect(pool.served).toEqual(["key-2", "key-2", "key-1"]);
+  });
+
   it("fails over in the order of the stages", async () => {
     const pool = await createPool({
       accounts: 3,
