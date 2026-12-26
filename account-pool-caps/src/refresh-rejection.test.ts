@@ -16,7 +16,7 @@ import {
 } from "./store.js";
 
 const MINUTE = 60_000;
-const ROUTE = "/api/v1/plugins/account-pool/http";
+const ROUTE = "/api/v1/plugins/account-pool-caps/http";
 const REFRESH_URL = "https://oauth.invalid/token";
 const USAGE_URL = "https://usage.invalid/usage";
 const UPSTREAM_URL = "https://upstream.invalid";
@@ -32,7 +32,7 @@ async function createPool(provider: PoolProvider, refreshFailureStatus = 400) {
   const dataDir = await fs.mkdtemp(
     path.join(tmpdir(), "bb-account-pool-rejection-"),
   );
-  const host = createFakePluginHost({ pluginId: "account-pool", dataDir });
+  const host = createFakePluginHost({ pluginId: "account-pool-caps", dataDir });
   const database = host.bb.storage.database();
   host.bb.storage.migrate(database, QUOTA_MIGRATIONS);
   const secretsDir = path.join(dataDir, "secrets");

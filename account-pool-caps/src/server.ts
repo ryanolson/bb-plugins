@@ -75,7 +75,7 @@ export interface AccountPoolPluginOptions {
 
 const DISPOSE_INSPECTION_TIMEOUT_MS = 2_000;
 const DISPOSE_INSPECTION_TIMEOUT = Symbol("dispose-inspection-timeout");
-const HUB_BASE_PATH = "/api/v1/plugins/account-pool/http";
+const HUB_BASE_PATH = "/api/v1/plugins/account-pool-caps/http";
 const CLAUDE_MODELS_ROUTE = "/claude/v1/models";
 const PLUGIN_ROUTE_PATH: Record<PoolProvider, string> = {
   claude: "",

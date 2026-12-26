@@ -46,7 +46,7 @@ import type {
 import { parentRequestHeaders, type ParentPool } from "./parent-pool.js";
 import { isHostUnreachableTransportError } from "./upstream-transport.js";
 
-const ROUTE = "/api/v1/plugins/account-pool/http";
+const ROUTE = "/api/v1/plugins/account-pool-caps/http";
 const DEFAULT_REFRESH_URL = "https://platform.claude.com/v1/oauth/token";
 const DEFAULT_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
 const DEFAULT_PROFILE_URL = "https://api.anthropic.com/api/oauth/profile";

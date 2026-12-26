@@ -204,7 +204,7 @@ function resetLabel(timestamp: number | null): string {
     return `resets in ${minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`}`;
   return `resets ${new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(timestamp)}`;
 }
-const STATUS_CACHE_KEY = "account-pool:status";
+const STATUS_CACHE_KEY = "account-pool-caps:status";
 
 function readCachedStatus(): PoolStatus | null {
   try {

@@ -8,7 +8,7 @@ import {
 } from "./parent-pool.js";
 
 const TOKEN = "vqMIj4xUiI3PyvKS2SllSKHsOfxLF_sAZwzNAAvV9TQ";
-const BASE_URL = "http://127.0.0.1:38886/api/v1/plugins/account-pool/http";
+const BASE_URL = "http://127.0.0.1:38886/api/v1/plugins/account-pool-caps/http";
 
 function env(overrides: Record<string, string>): NodeJS.ProcessEnv {
   return {

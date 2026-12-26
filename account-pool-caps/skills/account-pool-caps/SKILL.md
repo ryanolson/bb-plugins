@@ -1,5 +1,5 @@
 ---
-name: account-pool
+name: account-pool-caps
 description: "Configure or diagnose Account Pooler accounts, authentication, quota routing, and failover through bb pool."
 ---
 

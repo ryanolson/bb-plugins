@@ -94,7 +94,7 @@ function sdkStubs() {
     },
     plugins: {
       list: async () => ({
-        plugins: [{ id: "account-pool", enabled: true }],
+        plugins: [{ id: "account-pool-caps", enabled: true }],
       }),
     },
   };
@@ -312,7 +312,7 @@ async function createFixture(args: {
 }): Promise<Fixture> {
   const dataDir = await mkdtemp(path.join(tmpdir(), "bb-account-pool-"));
   const host = createFakePluginHost({
-    pluginId: "account-pool",
+    pluginId: "account-pool-caps",
     dataDir,
     sdk: sdkStubs(),
   });
@@ -492,7 +492,7 @@ describe("Account Pool plugin routes", () => {
     const route = await routeFor(fixture, "bb-harness");
     if (route.kind !== "routed") throw new Error("The plugin was not routed.");
     expect(route.baseUrl).toBe(
-      "http://127.0.0.1:38886/api/v1/plugins/account-pool/http",
+      "http://127.0.0.1:38886/api/v1/plugins/account-pool-caps/http",
     );
     expect(route.token).not.toBe(fixture.key);
     expect(await routeFor(fixture, "bb-harness")).toEqual(route);
@@ -558,7 +558,7 @@ describe("Account Pool plugin routes", () => {
     );
     if (route.kind !== "routed") throw new Error("The plugin was not routed.");
     expect(route.baseUrl).toBe(
-      "http://127.0.0.1:38886/api/v1/plugins/account-pool/http/v1",
+      "http://127.0.0.1:38886/api/v1/plugins/account-pool-caps/http/v1",
     );
     const response = await fixture.host.harness.behavior.fetchHttp(
       "POST",
@@ -628,7 +628,7 @@ describe("Account Pool plugin", () => {
       path.join(tmpdir(), "bb-account-pool-config-upgrade-"),
     );
     const host = createFakePluginHost({
-      pluginId: "account-pool",
+      pluginId: "account-pool-caps",
       dataDir,
       sdk: sdkStubs(),
     });
@@ -663,7 +663,7 @@ describe("Account Pool plugin", () => {
       path.join(tmpdir(), "bb-account-pool-config-"),
     );
     const host = createFakePluginHost({
-      pluginId: "account-pool",
+      pluginId: "account-pool-caps",
       dataDir,
       sdk: sdkStubs(),
     });
@@ -909,7 +909,7 @@ describe("Account Pool plugin", () => {
       };
     };
     const host = createFakePluginHost({
-      pluginId: "account-pool",
+      pluginId: "account-pool-caps",
       dataDir,
       sdk: sdkStubs(),
     });
@@ -981,7 +981,7 @@ describe("Account Pool plugin", () => {
     }
 
     const routed = await resolveCodexToken(host);
-    expect(routed.baseUrl).toBe("/api/v1/plugins/account-pool/http/v1");
+    expect(routed.baseUrl).toBe("/api/v1/plugins/account-pool-caps/http/v1");
     await expect(
       host.harness.behavior.resolveProviderEnvHealth("codex", {
         hostId: "host-one",
@@ -1169,7 +1169,7 @@ describe("Account Pool plugin", () => {
       });
     };
     const host = createFakePluginHost({
-      pluginId: "account-pool",
+      pluginId: "account-pool-caps",
       dataDir,
       sdk: sdkStubs(),
     });
@@ -1244,7 +1244,7 @@ describe("Account Pool plugin", () => {
   it("prunes token files for unenrolled hosts on startup and status", async () => {
     const dataDir = await mkdtemp(path.join(tmpdir(), "bb-pool-prune-"));
     const host = createFakePluginHost({
-      pluginId: "account-pool",
+      pluginId: "account-pool-caps",
       dataDir,
       sdk: sdkStubs(),
     });
@@ -1302,7 +1302,7 @@ describe("Account Pool plugin", () => {
     cleanups.push(upstream.close);
     const dataDir = await mkdtemp(path.join(tmpdir(), "bb-pool-move-"));
     const host = createFakePluginHost({
-      pluginId: "account-pool",
+      pluginId: "account-pool-caps",
       dataDir,
       sdk: sdkStubs(),
     });
@@ -1317,7 +1317,7 @@ describe("Account Pool plugin", () => {
     const legacyDir = path.join(
       dataDir,
       "plugins",
-      "account-pool",
+      "account-pool-caps",
       "secrets",
       "accounts",
     );
@@ -1446,7 +1446,7 @@ describe("Account Pool plugin", () => {
       path.join(tmpdir(), "bb-account-pool-empty-"),
     );
     const host = createFakePluginHost({
-      pluginId: "account-pool",
+      pluginId: "account-pool-caps",
       dataDir,
       sdk: sdkStubs(),
     });
@@ -1647,7 +1647,7 @@ describe("Account Pool plugin", () => {
   it("refuses unusable pool invocations instead of guessing", async () => {
     const dataDir = await mkdtemp(path.join(tmpdir(), "bb-account-pool-cli-"));
     const host = createFakePluginHost({
-      pluginId: "account-pool",
+      pluginId: "account-pool-caps",
       dataDir,
       sdk: sdkStubs(),
     });
@@ -1786,7 +1786,7 @@ describe("Account Pool plugin", () => {
     cleanups.push(oauth.close);
     const dataDir = await mkdtemp(path.join(tmpdir(), "bb-pool-login-rpc-"));
     const host = createFakePluginHost({
-      pluginId: "account-pool",
+      pluginId: "account-pool-caps",
       dataDir,
       sdk: sdkStubs(),
     });
@@ -1945,7 +1945,7 @@ describe("Account Pool plugin", () => {
     cleanups.push(auth.close);
     const dataDir = await mkdtemp(path.join(tmpdir(), "bb-pool-codex-login-"));
     const host = createFakePluginHost({
-      pluginId: "account-pool",
+      pluginId: "account-pool-caps",
       dataDir,
       sdk: sdkStubs(),
     });
@@ -2073,7 +2073,7 @@ describe("Account Pool plugin", () => {
     expect(first).toEqual([
       {
         name: "ANTHROPIC_BASE_URL",
-        value: { serverPath: "/api/v1/plugins/account-pool/http" },
+        value: { serverPath: "/api/v1/plugins/account-pool-caps/http" },
         reason: "Routed through the Account Pooler hub",
         recordValue: true,
       },
@@ -2112,7 +2112,7 @@ describe("Account Pool plugin", () => {
       {
         name: "BB_CLAUDE_MODELS_URL",
         value: {
-          serverPath: "/api/v1/plugins/account-pool/http/claude/v1/models",
+          serverPath: "/api/v1/plugins/account-pool-caps/http/claude/v1/models",
         },
         reason:
           "Claude Code lists only its cached models behind a custom base URL; bb lists the pooled accounts' models from the hub",
@@ -2120,7 +2120,7 @@ describe("Account Pool plugin", () => {
       },
       {
         name: "BB_ACCOUNT_POOL_PARENT_URL",
-        value: { serverPath: "/api/v1/plugins/account-pool/http" },
+        value: { serverPath: "/api/v1/plugins/account-pool-caps/http" },
         reason: "Account Pooler hub for nested bb servers on this machine",
         recordValue: true,
       },
@@ -2208,7 +2208,7 @@ describe("Account Pool plugin", () => {
       (entry) => entry.name === "BB_CLAUDE_MODELS_URL",
     )?.value;
     expect(modelsUrl).toEqual({
-      serverPath: "/api/v1/plugins/account-pool/http/claude/v1/models",
+      serverPath: "/api/v1/plugins/account-pool-caps/http/claude/v1/models",
     });
 
     const response = await fixture.host.harness.behavior.fetchHttp(
@@ -2261,7 +2261,7 @@ describe("Account Pool plugin", () => {
     expect(entries.filter((entry) => entry.name.startsWith("CODEX_"))).toEqual([
       {
         name: "CODEX_OPENAI_BASE_URL",
-        value: { serverPath: "/api/v1/plugins/account-pool/http/v1" },
+        value: { serverPath: "/api/v1/plugins/account-pool-caps/http/v1" },
         reason: "Routed through the Account Pooler hub",
         recordValue: true,
       },
@@ -2448,7 +2448,7 @@ describe("Account Pool plugin", () => {
       },
     ]);
     fixture.host.harness.sdk.stub("plugins.list", async () => ({
-      plugins: [{ id: "account-pool", enabled: false }],
+      plugins: [{ id: "account-pool-caps", enabled: false }],
     }));
     await fixture.host.harness.lifecycle.dispose();
     expect(fixture.host.harness.inspection.logEntries).toContainEqual({
@@ -2491,7 +2491,7 @@ describe("Account Pool plugin", () => {
       options: { disposeTimeoutMs: 10 },
     });
     fixture.host.harness.sdk.stub("plugins.list", async () => ({
-      plugins: [{ id: "account-pool", enabled: false }],
+      plugins: [{ id: "account-pool-caps", enabled: false }],
     }));
     fixture.host.harness.sdk.stub(
       "system.providerStates",
@@ -7117,7 +7117,7 @@ describe("Account Pool plugin", () => {
       }),
     ).resolves.toBeNull();
     await expect(resolveCodexToken(fixture.host)).resolves.toMatchObject({
-      baseUrl: "/api/v1/plugins/account-pool/http/v1",
+      baseUrl: "/api/v1/plugins/account-pool-caps/http/v1",
     });
     const result = statusSchema.parse(
       await fixture.host.harness.behavior.callRpc("status.get", null),
@@ -8790,7 +8790,7 @@ it("publishes pooled subscription usage without a display plugin and does not in
 it("publishes an empty shared usage group before any accounts or settings are configured", async () => {
   const dataDir = await mkdtemp(path.join(tmpdir(), "bb-empty-usage-pool-"));
   const host = createFakePluginHost({
-    pluginId: "account-pool",
+    pluginId: "account-pool-caps",
     dataDir,
     sdk: sdkStubs(),
   });
@@ -8867,7 +8867,7 @@ describe("Account Pool nested proxy", () => {
       path.join(tmpdir(), "bb-account-pool-child-"),
     );
     const host = createFakePluginHost({
-      pluginId: "account-pool",
+      pluginId: "account-pool-caps",
       dataDir,
       sdk: sdkStubs(),
     });
@@ -9015,7 +9015,7 @@ describe("Account Pool nested proxy", () => {
     ]);
     expect(
       entries.find((entry) => entry.name === "ANTHROPIC_BASE_URL")?.value,
-    ).toEqual({ serverPath: "/api/v1/plugins/account-pool/http" });
+    ).toEqual({ serverPath: "/api/v1/plugins/account-pool-caps/http" });
     expect(
       entries.find((entry) => entry.name === "ANTHROPIC_AUTH_TOKEN")?.value,
     ).not.toBe(PARENT_TOKEN);

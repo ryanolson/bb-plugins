@@ -17,7 +17,7 @@ afterEach(() => {
   window.localStorage.clear();
 });
 
-const STATUS_CACHE_KEY = "account-pool:status";
+const STATUS_CACHE_KEY = "account-pool-caps:status";
 
 function claudeWindow(
   slot: LimitWindow["slot"],
@@ -105,7 +105,7 @@ function account(overrides: Partial<AccountSummary> = {}): AccountSummary {
 
 function status(accounts: AccountSummary[] = [account()]): PoolStatus {
   return {
-    route: "/api/v1/plugins/account-pool/http",
+    route: "/api/v1/plugins/account-pool-caps/http",
     enabledAccountCount: accounts.filter((item) => item.enabled).length,
     inFlight: 2,
     accepting: true,

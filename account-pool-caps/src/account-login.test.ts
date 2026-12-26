@@ -180,7 +180,7 @@ class FakeProviders {
 async function startPool(providers: FakeProviders) {
   const dataDir = await mkdtemp(path.join(tmpdir(), "bb-account-login-"));
   const host = createFakePluginHost({
-    pluginId: "account-pool",
+    pluginId: "account-pool-caps",
     dataDir,
     sdk: {
       hosts: { list: async () => [{ id: "host-one", name: "One" }] },
@@ -188,7 +188,7 @@ async function startPool(providers: FakeProviders) {
       system: { providerStates: async () => ({ providers: [] }) },
       plugins: {
         list: async () => ({
-          plugins: [{ id: "account-pool", enabled: true }],
+          plugins: [{ id: "account-pool-caps", enabled: true }],
         }),
       },
     },

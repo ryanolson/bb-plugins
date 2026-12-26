@@ -2,7 +2,7 @@ The builtin Account Pooler plugin is disabled by default. Enable it, add Claude
 or Codex credentials, and inspect its proxy routes and account quota with:
 
 ```sh
-bb plugin enable account-pool
+bb plugin enable account-pool-caps
 bb pool account add --provider claude --login [--label <text>] [--priority <n>]
 printf '%s\n' "$CLAUDE_AUTH_CODE" | bb pool account login-complete --session <id> --code-stdin
 bb pool account add --provider codex --login [--label <text>] [--priority <n>]

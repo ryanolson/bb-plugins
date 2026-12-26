@@ -38,7 +38,7 @@ function delayedAccountReads(kv: PluginKvStorage): PluginKvStorage {
 describe("AccountStore", () => {
   it("loads account metadata written before account UUIDs were stored", async () => {
     const dataDir = await mkdtemp(path.join(tmpdir(), "bb-account-store-"));
-    const host = createFakePluginHost({ pluginId: "account-pool", dataDir });
+    const host = createFakePluginHost({ pluginId: "account-pool-caps", dataDir });
     const store = new AccountStore(
       host.bb.storage.kv,
       path.join(dataDir, "secrets"),
@@ -69,7 +69,7 @@ describe("AccountStore", () => {
 
   it("preserves both accounts added concurrently", async () => {
     const dataDir = await mkdtemp(path.join(tmpdir(), "bb-account-store-"));
-    const host = createFakePluginHost({ pluginId: "account-pool", dataDir });
+    const host = createFakePluginHost({ pluginId: "account-pool-caps", dataDir });
     const secretsDir = path.join(dataDir, "secrets");
     const store = new AccountStore(
       delayedAccountReads(host.bb.storage.kv),
