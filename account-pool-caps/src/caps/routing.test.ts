@@ -579,6 +579,39 @@ describe("stages", () => {
     expect(await next(pool)).toEqual({ accountId: first, stage: null });
   });
 
+  it("counts a percentage to the cent of the cap", async () => {
+    const pool = await createPool({ reply: () => claudeReply(89.99998) });
+    await pool.setCap(pool.ids[0]!, 100);
+    await finish(await pool.ask("a"));
+    expect(await next(pool)).toEqual({ accountId: pool.ids[0], stage: 0 });
+  });
+
+  it("names an account with quota before one that needs extra usage", async () => {
+    const pool = await createPool({
+      reply: (key) =>
+        key === "key-1"
+          ? new Response(claudeEvents(1), {
+              headers: {
+                ...EVENT_STREAM.headers,
+                "anthropic-ratelimit-unified-5h-status": "rejected",
+                "anthropic-ratelimit-unified-5h-utilization": "1",
+                "anthropic-ratelimit-unified-5h-reset": String(
+                  NOW / 1_000 + 3_600,
+                ),
+                "anthropic-ratelimit-unified-overage-status": "allowed",
+              },
+            })
+          : claudeReply(1),
+    });
+    const [first, second] = pool.ids;
+    await pool.cli("caps", "stages", "claude", `${first},${second}`);
+    await finish(await pool.ask("a"));
+    expect((await pool.account(first!)).status).toBe("ready");
+    expect(await next(pool)).toEqual({ accountId: second, stage: 0 });
+    await finish(await pool.ask("b"));
+    expect(pool.served).toEqual(["key-1", "key-2"]);
+  });
+
   it("goes back to the default stages, and to none without a cap", async () => {
     const pool = await createPool({});
     const [first, second] = pool.ids;
@@ -628,6 +661,35 @@ describe("bumps", () => {
       effectiveCapUsd: 60,
       bumps: [{ usd: 500 }, { usd: -450 }],
     });
+  });
+});
+
+describe("bumps when the week changes", () => {
+  const SUNDAY = Date.parse("2026-12-27T20:00:00Z");
+
+  it("keeps a bump and its correction together", async () => {
+    const pool = await createPool({ accounts: 1 });
+    const [id] = pool.ids;
+    await pool.setCap(id!, 10);
+    await pool.cli("caps", "bump", id!, "--usd", "50");
+    pool.advanceTo(SUNDAY);
+    await pool.cli("caps", "bump", id!, "--usd=-50");
+    await pool.cli("caps", "config", "--week-starts-on", "sunday");
+    expect((await pool.report()).accounts[0]?.effectiveCapUsd).toBe(10);
+  });
+
+  it("does not bring back a bump that ended", async () => {
+    const pool = await createPool({ accounts: 1 });
+    const [id] = pool.ids;
+    const effective = async () =>
+      (await pool.report()).accounts[0]?.effectiveCapUsd;
+    await pool.setCap(id!, 10);
+    await pool.cli("caps", "bump", id!, "--usd", "50");
+    expect(await effective()).toBe(60);
+    pool.advanceTo(WEEK_END);
+    expect(await effective()).toBe(10);
+    await pool.cli("caps", "config", "--week-starts-on", "friday");
+    expect(await effective()).toBe(10);
   });
 });
 

@@ -1,4 +1,4 @@
-import { useState, type ComponentProps } from "react";
+import { useRef, useState, type ComponentProps } from "react";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { errorText } from "./spend-view.js";
@@ -33,21 +33,27 @@ export function EditableField({
 } & Pick<ComponentProps<"input">, "inputMode" | "placeholder" | "list">) {
   const [draft, setDraft] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The text that is on its way, which `saved` does not show yet.
+  const saving = useRef<string | null>(null);
   const text = draft ?? saved;
   const unit = text === "" ? undefined : (prefix ?? suffix);
   const commit = async () => {
-    if (draft === null || draft.trim() === saved) {
+    if (draft === null || draft.trim() === (saving.current ?? saved)) {
       setDraft(null);
       setError(null);
       return;
     }
+    const submitted = draft.trim();
+    saving.current = submitted;
     try {
-      await save(draft.trim());
+      await save(submitted);
       // Keep what was typed while this text was being saved.
       setDraft((current) => (current === draft ? null : current));
       setError(null);
     } catch (saveError) {
       setError(errorText(saveError));
+    } finally {
+      if (saving.current === submitted) saving.current = null;
     }
   };
   return (

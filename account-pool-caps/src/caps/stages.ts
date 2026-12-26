@@ -47,7 +47,7 @@ export function defaultStages(
 export function placements<T extends Candidate>(
   stages: readonly Stage[],
   candidates: readonly T[],
-  capShare: (accountId: string) => number | null,
+  isBelowCapShare: (accountId: string, percent: number) => boolean,
   family: ModelFamily | null,
   now: number,
 ): Placement<T>[] {
@@ -61,7 +61,7 @@ export function placements<T extends Candidate>(
   );
   const hasRoom = ({ account, quota }: T, untilPercent: number | null) =>
     untilPercent === null ||
-    ((capShare(account.id) ?? 0) < untilPercent / 100 &&
+    (isBelowCapShare(account.id, untilPercent) &&
       !isPastThreshold(quota, family, untilPercent / 100, now));
   const chosen = listed.filter(({ candidate, untilPercent }) =>
     hasRoom(candidate, untilPercent),

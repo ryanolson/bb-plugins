@@ -76,6 +76,7 @@ export class SpendStore {
       account_id TEXT NOT NULL,
       usd REAL NOT NULL,
       at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
       note TEXT
     )`);
   }
@@ -133,23 +134,38 @@ export class SpendStore {
     })();
   }
 
-  addBump({ accountId, usd, at, note }: Bump): void {
+  addBump({ accountId, usd, at, note }: Bump, expiresAt: number): void {
     this.db
       .prepare(
-        "INSERT INTO caps_bumps (account_id, usd, at, note) VALUES (?, ?, ?, ?)",
+        "INSERT INTO caps_bumps (account_id, usd, at, expires_at, note) VALUES (?, ?, ?, ?, ?)",
       )
-      .run(accountId, usd, at, note);
+      .run(accountId, usd, at, expiresAt, note);
   }
 
-  /** Bumps made from `from` up to, but not including, `to`, oldest first. */
-  bumps(from: number, to: number): Bump[] {
+  /** The bumps that still count at `now`, oldest first. */
+  activeBumps(now: number): Bump[] {
+    return this.bumps("expires_at > ?", now);
+  }
+
+  bumpsSince(from: number): Bump[] {
+    return this.bumps("at >= ?", from);
+  }
+
+  /** Moves the end of the active bumps when the week itself changes. */
+  expireBumpsAt(expiresAt: number, now: number): void {
+    this.db
+      .prepare("UPDATE caps_bumps SET expires_at = ? WHERE expires_at > ?")
+      .run(expiresAt, now);
+  }
+
+  private bumps(condition: string, value: number): Bump[] {
     return z.array(bumpRowSchema).parse(
       this.db
         .prepare(
           `SELECT account_id AS accountId, usd, at, note FROM caps_bumps
-             WHERE at >= ? AND at < ? ORDER BY id`,
+             WHERE ${condition} ORDER BY id`,
         )
-        .all(from, to),
+        .all(value),
     );
   }
 

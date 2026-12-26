@@ -88,7 +88,8 @@ function StageItem({
   accounts,
   nextId,
   order,
-  change,
+  save,
+  press,
 }: {
   stage: Stage;
   index: number;
@@ -96,12 +97,13 @@ function StageItem({
   /** The account of this stage that takes the next new conversation. */
   nextId: string | null;
   order: React.ReactNode;
-  change: (stage: Stage) => Promise<void>;
+  /** Rejects when it fails, for the field to show. */
+  save: (stage: Stage) => Promise<void>;
+  press: (stage: Stage) => void;
 }) {
   const { accountIds, untilPercent } = stage;
   const name = `stage ${index + 1}`;
-  const setAccounts = (ids: string[]) =>
-    void change({ ...stage, accountIds: ids });
+  const setAccounts = (ids: string[]) => press({ ...stage, accountIds: ids });
   const others = accounts.filter(
     (item) => !accountIds.includes(item.accountId),
   );
@@ -121,7 +123,7 @@ function StageItem({
             save={async (text) => {
               const percent = parseAmount(text, 100);
               if (percent === null) throw new Error("Use 1 to 100.");
-              await change({ ...stage, untilPercent: percent.value });
+              await save({ ...stage, untilPercent: percent.value });
             }}
           />
           {order}
@@ -200,11 +202,24 @@ export function StagesEditor({
       });
       await refresh();
       setError(null);
-    } catch (saveError) {
-      setError(errorText(saveError));
+    } finally {
+      setDraft((current) => (current === next ? null : current));
     }
-    setDraft((current) => (current === next ? null : current));
   };
+  const press = (next: Stage[] | null) =>
+    void save(next).catch((saveError: unknown) =>
+      setError(errorText(saveError)),
+    );
+  const replaced = (index: number, stage: Stage) =>
+    stages.map((item, other) => (other === index ? stage : item));
+  // A key that moves with the stage, so that a typed percentage does too.
+  const seen = new Map<string, number>();
+  const keys = stages.map(({ accountIds }) => {
+    const ids = accountIds.join();
+    const count = seen.get(ids) ?? 0;
+    seen.set(ids, count + 1);
+    return `${ids}#${count}`;
+  });
   const listed = new Set(stages.flatMap(({ accountIds }) => accountIds));
   const unlisted = accounts.filter((item) => !listed.has(item.accountId));
   return (
@@ -223,7 +238,7 @@ export function StagesEditor({
       ) : null}
       {stages.map((stage, index) => (
         <StageItem
-          key={index}
+          key={keys[index]}
           stage={stage}
           index={index}
           accounts={accounts}
@@ -237,14 +252,11 @@ export function StagesEditor({
               name={`stage ${index + 1}`}
               items={stages}
               index={index}
-              change={(next) => void save(next)}
+              change={press}
             />
           }
-          change={(changed) =>
-            save(
-              stages.map((item, other) => (other === index ? changed : item)),
-            )
-          }
+          save={(changed) => save(replaced(index, changed))}
+          press={(changed) => press(replaced(index, changed))}
         />
       ))}
       {stages.length === 0 || unlisted.length === 0 ? null : (
@@ -257,13 +269,13 @@ export function StagesEditor({
         <SettingsListAction
           disabled={stages.length >= MAX_STAGES}
           onClick={() =>
-            void save([...stages, { accountIds: [], untilPercent: null }])
+            press([...stages, { accountIds: [], untilPercent: null }])
           }
         >
           Add stage
         </SettingsListAction>
         {routing.custom ? (
-          <SettingsListAction icon="RotateCcw" onClick={() => void save(null)}>
+          <SettingsListAction icon="RotateCcw" onClick={() => press(null)}>
             Use the default stages
           </SettingsListAction>
         ) : stages.length === 0 ? null : (

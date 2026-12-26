@@ -116,7 +116,7 @@ describe("weekly caps settings", () => {
 
   async function renderSettings(
     options: {
-      report?: SpendReport;
+      report?: SpendReport | (() => SpendReport);
       rpc?: Record<string, (input: unknown) => unknown>;
     } = {},
   ) {
@@ -132,7 +132,9 @@ describe("weekly caps settings", () => {
       {
         rpc: {
           [spendReportMethod]: () =>
-            options.report ?? report([account(), CAPPED]),
+            typeof options.report === "function"
+              ? options.report()
+              : (options.report ?? report([account(), CAPPED])),
           "caps.setAccount": record("caps.setAccount"),
           "caps.setStages": record("caps.setStages"),
           "caps.setPolicy": record("caps.setPolicy"),
@@ -184,6 +186,63 @@ describe("weekly caps settings", () => {
     expect(view.getByLabelText(CAP_FIELD)).toHaveProperty("value", "20");
     fireEvent.blur(input);
     await waitFor(() => expect(calls).toHaveLength(2));
+  });
+
+  it("saves the earlier amount again when it is restored during a save", async () => {
+    let finishSave = () => {};
+    const { calls, type } = await renderSettings({
+      rpc: {
+        "caps.setAccount": () =>
+          new Promise<null>((resolve) => {
+            finishSave = () => resolve(null);
+          }),
+      },
+    });
+    type(CAP_FIELD, "50");
+    await waitFor(() => expect(calls).toHaveLength(1));
+    type(CAP_FIELD, "100");
+    await act(async () => finishSave());
+    expect(calls.map(([, input]) => input)).toEqual([
+      { accountId: FIRST, weeklyCapUsd: 50 },
+      { accountId: FIRST, weeklyCapUsd: 100 },
+    ]);
+  });
+
+  it("keeps a percentage that could not be saved", async () => {
+    const { view, type } = await renderSettings({
+      rpc: {
+        "caps.setStages": () => {
+          throw new Error("No connection.");
+        },
+      },
+    });
+    type("Percentage of stage 1", "63");
+    await waitFor(() => view.getByText("No connection."));
+    expect(view.getByLabelText("Percentage of stage 1")).toHaveProperty(
+      "value",
+      "63",
+    );
+  });
+
+  it("keeps a typed percentage with its stage when the stages move", async () => {
+    let current = report([account(), CAPPED]);
+    const { view, calls, type, press } = await renderSettings({
+      report: () => current,
+    });
+    type("Percentage of stage 1", "101");
+    await waitFor(() => view.getByRole("alert"));
+    const { stages } = current.routing[0]!;
+    current = report([account(), CAPPED], {
+      stages: [stages[1]!, stages[0]!],
+    });
+    press("Move stage 1 down");
+    await waitFor(() => expect(calls).toHaveLength(1));
+    await waitFor(() =>
+      expect(view.queryByLabelText("Percentage of stage 3")).toBeNull(),
+    );
+    const value = (index: number) =>
+      view.getByLabelText(`Percentage of stage ${index}`).getAttribute("value");
+    expect([value(1), value(2)]).toEqual(["75", "101"]);
   });
 
   it.each([

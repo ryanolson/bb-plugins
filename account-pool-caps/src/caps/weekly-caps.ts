@@ -7,7 +7,7 @@ import {
   type ModelFamily,
   type PoolProvider,
 } from "../contracts.js";
-import { isUsageRestricted } from "../quota.js";
+import { isQuotaExhausted, isUsageRestricted } from "../quota.js";
 import { ACCOUNT_POOL_ACCOUNTS_CHANGED } from "../realtime.js";
 import {
   CAPS_CHANGED,
@@ -103,10 +103,10 @@ export class WeeklyCaps implements HubCaps {
   cappedUntil(accountId: string, now: number): number | null {
     const cap = this.config.weeklyCapsUsd[accountId];
     if (cap === undefined) return null;
-    const week = this.calendar.weekOf(now);
-    const totals = this.totals(accountId, week);
-    if (totals === null) return null;
-    return totals.spentUsd >= micros(cap + totals.bumpUsd) ? week.endsAt : null;
+    const totals = this.totals(accountId, now);
+    return totals !== null && totals.spentUsd >= micros(cap + totals.bumpUsd)
+      ? this.calendar.weekOf(now).endsAt
+      : null;
   }
 
   tiers<T extends { account: Account; quota: AccountQuota }>(
@@ -122,7 +122,7 @@ export class WeeklyCaps implements HubCaps {
       : placements(
           stages,
           serving,
-          (id) => this.capShare(id, now),
+          (id, percent) => this.isBelow(id, percent, now),
           family,
           now,
         ).map(({ candidate }) => [candidate]);
@@ -173,18 +173,18 @@ export class WeeklyCaps implements HubCaps {
     if (this.config.weeklyCapsUsd[accountId] === undefined)
       throw new Error("This account has no weekly cap to raise.");
     const at = this.now();
-    const { startsAt, endsAt } = this.calendar.weekOf(at);
     const earlier = sum(
-      this.spend
-        .bumps(startsAt, endsAt)
-        .filter((bump) => bump.accountId === accountId),
+      this.spend.activeBumps(at).filter((bump) => bump.accountId === accountId),
       (bump) => bump.usd,
     );
     if (micros(earlier + usd) < 0)
       throw new Error(
         `Only the $${earlier.toFixed(2)} bumped this week can be taken back.`,
       );
-    this.spend.addBump({ accountId, usd, at, note: note || null });
+    this.spend.addBump(
+      { accountId, usd, at, note: note || null },
+      this.calendar.weekOf(at).endsAt,
+    );
     this.thisWeek.delete(accountId);
     this.publishChange();
   }
@@ -193,7 +193,7 @@ export class WeeklyCaps implements HubCaps {
     const now = this.now();
     const week = this.calendar.weekOf(now);
     const rows = this.spend.rows(week.firstDay, week.nextFirstDay);
-    const bumps = this.spend.bumps(week.startsAt, week.endsAt);
+    const bumps = this.spend.activeBumps(now);
     const routing = providerSchema.options
       .filter((provider) => accounts.some((item) => item.provider === provider))
       .map((provider) => this.routing(provider, accounts, now));
@@ -225,8 +225,7 @@ export class WeeklyCaps implements HubCaps {
   }
 
   bumpHistory(weeks: number): Bump[] {
-    const { first, last } = this.weeks(weeks);
-    return this.spend.bumps(first.startsAt, last.endsAt);
+    return this.spend.bumpsSince(this.weeks(weeks).first.startsAt);
   }
 
   private weeks(count: number): { first: Week; last: Week } {
@@ -251,14 +250,18 @@ export class WeeklyCaps implements HubCaps {
   }
 
   /**
-   * Spend as a share of the cap without bumps. A bump raises only the last
-   * stage, so other accounts are still used before the extra money is.
+   * Whether the account spent less than that much of its cap without bumps. A
+   * bump raises only the stages without a percentage, so other accounts are
+   * still used before the extra money is.
    */
-  private capShare(accountId: string, now: number): number | null {
+  private isBelow(accountId: string, percent: number, now: number): boolean {
     const cap = this.config.weeklyCapsUsd[accountId];
-    if (cap === undefined) return null;
-    const totals = this.totals(accountId, this.calendar.weekOf(now));
-    return totals === null ? null : micros(totals.spentUsd / cap);
+    const totals = cap === undefined ? null : this.totals(accountId, now);
+    return (
+      cap === undefined ||
+      totals === null ||
+      totals.spentUsd < micros((cap * percent) / 100)
+    );
   }
 
   private routing(
@@ -275,19 +278,21 @@ export class WeeklyCaps implements HubCaps {
       }));
     const [next] = placements(
       stages ?? [],
-      ready,
-      (id) => this.capShare(id, now),
+      ready.filter(({ quota }) => !isQuotaExhausted(quota, null, now)),
+      (id, percent) => this.isBelow(id, percent, now),
       null,
       now,
     );
+    // An account that needs paid extra usage is ready too, but serves last.
+    const accountId = (next?.candidate ?? ready[0])?.account.id;
     return {
       provider,
       stages: stages ?? [],
       custom: this.config.stages[provider] !== undefined,
       next:
-        stages === null || next === undefined
+        stages === null || accountId === undefined
           ? null
-          : { accountId: next.candidate.account.id, stage: next.stage },
+          : { accountId, stage: next?.stage ?? null },
     };
   }
 
@@ -385,12 +390,13 @@ export class WeeklyCaps implements HubCaps {
   }
 
   /** Null when they cannot be read: accounting must not stop requests. */
-  private totals(accountId: string, week: Week): WeekTotals | null {
+  private totals(accountId: string, now: number): WeekTotals | null {
+    const week = this.calendar.weekOf(now);
     const known = this.thisWeek.get(accountId);
     if (known?.firstDay === week.firstDay) return known;
     try {
       const rows = this.spend.rows(week.firstDay, week.nextFirstDay, accountId);
-      const bumps = this.spend.bumps(week.startsAt, week.endsAt);
+      const bumps = this.spend.activeBumps(now);
       const totals = {
         firstDay: week.firstDay,
         spentUsd: micros(sum(rows, (row) => row.usd)),
@@ -414,6 +420,8 @@ export class WeeklyCaps implements HubCaps {
       await this.bb.storage.kv.set(CONFIG_KEY, config);
       this.config = config;
       this.calendar = new WeekCalendar(config.timeZone, config.weekStartsOn);
+      const now = this.now();
+      this.spend.expireBumpsAt(this.calendar.weekOf(now).endsAt, now);
       this.thisWeek.clear();
       this.publishChange();
     });

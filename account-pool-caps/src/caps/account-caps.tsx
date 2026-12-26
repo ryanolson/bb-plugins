@@ -56,7 +56,10 @@ function BumpForm({
           });
       }}
     >
-      <div className="flex flex-wrap items-center gap-2">
+      <fieldset
+        disabled={saving}
+        className="flex min-w-0 flex-wrap items-center gap-2"
+      >
         <Input
           autoFocus
           className="h-8 w-28"
@@ -74,13 +77,13 @@ function BumpForm({
           value={note}
           onChange={(event) => setNote(event.target.value)}
         />
-        <Button type="submit" size="sm" disabled={!valid || saving}>
+        <Button type="submit" size="sm" disabled={!valid}>
           Add bump
         </Button>
         <Button type="button" size="sm" variant="ghost" onClick={close}>
           Cancel
         </Button>
-      </div>
+      </fieldset>
       {error === null ? (
         <p className="text-xs text-subtle-foreground/75">
           Raises the cap until this week ends. A negative amount takes back an

@@ -17,6 +17,7 @@ As soon as one account of a provider has a weekly cap, that provider gets these 
 - The percentage counts the cap without bumps, so a bump does not delay stage 2. An account with a cap and provider limits stops at whichever comes first.
 - When no stage has room, any account that can still serve is used, until its provider refuses it or its cap stops it. Accounts in no stage come last.
 - A running conversation stays on its account past the percentage, and so do its subagents.
+- A limit for one model family moves only the requests for that family, so they can go to another account than the one the settings show as next.
 - Stages replace the pooler's account selection and switch threshold. A provider without a cap and without saved stages routes as upstream does.
 
 Edit the stages in the plugin's settings, or with `bb pool caps stages`. Saved stages name accounts, so an account you add later is in none of them until you add it.
@@ -33,13 +34,13 @@ bb pool caps config --time-zone America/Los_Angeles --week-starts-on monday
 bb pool spend --weeks 4                         # tokens per day, account and model
 ```
 
-No account has a cap until you set one. A bump raises one account's cap until the week ends and leaves the cap itself unchanged. A negative amount (`--usd=-100`) takes back an earlier bump of the same week.
+No account has a cap until you set one. A bump raises one account's cap until the week ends and leaves the cap itself unchanged. A change of the week moves the end of the active bumps with it. A negative amount (`--usd=-100`) takes back an earlier bump of the same week.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `--time-zone` | `America/Los_Angeles` | Time zone of the days and of the week. Recorded days keep the date they had, so a change near the start of a week can move a few hours of spend into the other week. |
 | `--week-starts-on` | `monday` | First day of the week, from 00:00. |
-| `--pinned-conversations` | `finish` | What a running conversation does when its account reaches the cap. `finish`: it stays until it is idle for 65 minutes, so the account can pass its cap. Its subagents and new conversations go elsewhere. `move`: it leaves at its next request. |
+| `--pinned-conversations` | `finish` | What a running conversation does when its account reaches the cap. `finish`: it stays until it is idle for 65 minutes, so the account can pass its cap. New conversations go elsewhere, and so do subagents that start after the cap was reached. `move`: it leaves at its next request. |
 
 ## How spend is counted
 
