@@ -4,42 +4,44 @@ import {
   useBbNavigate,
   type ExperimentalSidebarFooterDisclosureProps,
 } from "@get-bb/plugin-sdk/app";
-import type { AccountSpend } from "./contract.js";
+import type { AccountSpend, SpendReport } from "./contract.js";
 import {
   CapBar,
-  formatWeekEnd,
+  formatTime,
+  limitLabels,
   spendCaveat,
   spendLabel,
   useSpendReport,
 } from "./spend-view.js";
 
-const MINUTES_PER_DAY = 1_440;
-
-function limitLabel({
-  windowMinutes,
-  utilization,
-}: AccountSpend["limits"][number]): string | null {
-  if (utilization === null || windowMinutes === null) return null;
-  const window =
-    windowMinutes % MINUTES_PER_DAY === 0
-      ? `${windowMinutes / MINUTES_PER_DAY}d`
-      : `${Math.round(windowMinutes / 60)}h`;
-  return `${window} ${Math.round(utilization * 100)}%`;
-}
-
-function stateLabel(account: AccountSpend): string | null {
+function stateLabel(
+  account: AccountSpend,
+  { routing }: SpendReport,
+): string | null {
   if (account.status === "error") return "Error";
   if (account.cappedUntil !== null) return "Weekly cap reached";
   if (account.status === "exhausted") return "Limit reached";
   if (account.status === "held") return "Rate limited";
-  return account.active ? "Active" : null;
+  if (!account.active) return null;
+  const next = routing.find(
+    ({ provider }) => provider === account.provider,
+  )?.next;
+  return next === null || next === undefined || next.stage === null
+    ? "Active"
+    : `Active, stage ${next.stage + 1}`;
 }
 
-function AccountRow({ account }: { account: AccountSpend }) {
+function AccountRow({
+  account,
+  report,
+}: {
+  account: AccountSpend;
+  report: SpendReport;
+}) {
   const { providers } = useProviders();
   const providerId = account.provider === "claude" ? "claude-code" : "codex";
-  const state = stateLabel(account);
-  const limits = account.limits.map(limitLabel).filter((item) => item !== null);
+  const state = stateLabel(account, report);
+  const limits = limitLabels(account);
   return (
     <li className="space-y-1" title={spendCaveat(account) ?? undefined}>
       <div className="flex items-center gap-1.5 text-2xs">
@@ -110,11 +112,16 @@ export function AccountPoolFooter({
           <>
             <ul className="space-y-2.5">
               {accounts.map((account) => (
-                <AccountRow key={account.accountId} account={account} />
+                <AccountRow
+                  key={account.accountId}
+                  account={account}
+                  report={report}
+                />
               ))}
             </ul>
             <p className="text-2xs text-subtle-foreground">
-              Estimated at API prices. The week ends {formatWeekEnd(report)}.
+              Estimated at API prices. The week ends{" "}
+              {formatTime(report.weekEndsAt, report)}.
             </p>
           </>
         )}

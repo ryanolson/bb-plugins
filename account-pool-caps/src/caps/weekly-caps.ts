@@ -1,5 +1,12 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import type { Account, AccountQuota, AccountSummary } from "../contracts.js";
+import {
+  providerSchema,
+  type Account,
+  type AccountQuota,
+  type AccountSummary,
+  type ModelFamily,
+  type PoolProvider,
+} from "../contracts.js";
 import { isUsageRestricted } from "../quota.js";
 import { ACCOUNT_POOL_ACCOUNTS_CHANGED } from "../realtime.js";
 import {
@@ -10,11 +17,14 @@ import {
   type CapsConfig,
   type CapsPolicy,
   type CapsPolicyInput,
+  type ProviderRouting,
   type SpendReport,
+  type Stage,
 } from "./contract.js";
 import type { HubCaps } from "./hub-hooks.js";
 import { capsRpcContract, spendRpcContract } from "./rpc.js";
-import { SpendStore, type SpendRow } from "./spend-store.js";
+import { SpendStore, type Bump, type SpendRow } from "./spend-store.js";
+import { defaultStages, placements } from "./stages.js";
 import {
   meterResponse,
   type ResponseUsage,
@@ -29,6 +39,17 @@ function sum<T>(items: readonly T[], value: (item: T) => number): number {
   return items.reduce((total, item) => total + value(item), 0);
 }
 
+/** Whole millionths, because 0.1 + 0.7 is below a cap of 0.8. */
+function micros(usd: number): number {
+  return Math.round(usd * 1_000_000) / 1_000_000;
+}
+
+interface WeekTotals {
+  firstDay: string;
+  spentUsd: number;
+  bumpUsd: number;
+}
+
 /** `/v1/messages/count_tokens` and the image routes bill no tokens here. */
 function usageFormat(requestUrl: string): UsageFormat | null {
   const { pathname } = new URL(requestUrl);
@@ -39,7 +60,7 @@ function usageFormat(requestUrl: string): UsageFormat | null {
 
 export class WeeklyCaps implements HubCaps {
   private calendar: WeekCalendar;
-  private spentThisWeek = new Map<string, { firstDay: string; usd: number }>();
+  private thisWeek = new Map<string, WeekTotals>();
   private saving: Promise<void> = Promise.resolve();
 
   private constructor(
@@ -83,13 +104,28 @@ export class WeeklyCaps implements HubCaps {
     const cap = this.config.weeklyCapsUsd[accountId];
     if (cap === undefined) return null;
     const week = this.calendar.weekOf(now);
-    try {
-      return this.spentUsd(accountId, week) >= cap ? week.endsAt : null;
-    } catch (error) {
-      // Accounting must not stop requests, so an unreadable count is no cap.
-      this.warn("read", error);
-      return null;
-    }
+    const totals = this.totals(accountId, week);
+    if (totals === null) return null;
+    return totals.spentUsd >= micros(cap + totals.bumpUsd) ? week.endsAt : null;
+  }
+
+  tiers<T extends { account: Account; quota: AccountQuota }>(
+    provider: PoolProvider,
+    accounts: readonly Account[],
+    serving: readonly T[],
+    family: ModelFamily | null,
+    now: number,
+  ): T[][] | null {
+    const stages = this.stagesOf(provider, accounts);
+    return stages === null
+      ? null
+      : placements(
+          stages,
+          serving,
+          (id) => this.capShare(id, now),
+          family,
+          now,
+        ).map(({ candidate }) => [candidate]);
   }
 
   meter(account: Account, requestUrl: string, response: Response): Response {
@@ -100,7 +136,7 @@ export class WeeklyCaps implements HubCaps {
   }
 
   policy(): CapsPolicy {
-    const { weeklyCapsUsd: _caps, ...policy } = this.config;
+    const { weeklyCapsUsd: _caps, stages: _stages, ...policy } = this.config;
     return policy;
   }
 
@@ -119,31 +155,140 @@ export class WeeklyCaps implements HubCaps {
     });
   }
 
+  async setStages(
+    provider: PoolProvider,
+    stages: Stage[] | null,
+  ): Promise<void> {
+    await this.update((config) => {
+      const { [provider]: _previous, ...others } = config.stages;
+      return {
+        ...config,
+        stages: stages === null ? others : { ...others, [provider]: stages },
+      };
+    });
+  }
+
+  /** Raises one account's cap until the week ends. */
+  bump(accountId: string, usd: number, note: string | null): void {
+    if (this.config.weeklyCapsUsd[accountId] === undefined)
+      throw new Error("This account has no weekly cap to raise.");
+    const at = this.now();
+    const { startsAt, endsAt } = this.calendar.weekOf(at);
+    const earlier = sum(
+      this.spend
+        .bumps(startsAt, endsAt)
+        .filter((bump) => bump.accountId === accountId),
+      (bump) => bump.usd,
+    );
+    if (micros(earlier + usd) < 0)
+      throw new Error(
+        `Only the $${earlier.toFixed(2)} bumped this week can be taken back.`,
+      );
+    this.spend.addBump({ accountId, usd, at, note: note || null });
+    this.thisWeek.delete(accountId);
+    this.publishChange();
+  }
+
   report(accounts: readonly AccountSummary[]): SpendReport {
     const now = this.now();
     const week = this.calendar.weekOf(now);
     const rows = this.spend.rows(week.firstDay, week.nextFirstDay);
+    const bumps = this.spend.bumps(week.startsAt, week.endsAt);
+    const routing = providerSchema.options
+      .filter((provider) => accounts.some((item) => item.provider === provider))
+      .map((provider) => this.routing(provider, accounts, now));
     return {
       weekStartsAt: week.startsAt,
       weekEndsAt: week.endsAt,
       policy: this.policy(),
-      accounts: accounts.map((account) =>
-        this.accountSpend(
+      routing,
+      accounts: accounts.map((account) => ({
+        ...this.accountSpend(
           account,
           rows.filter((row) => row.accountId === account.id),
+          bumps.filter((bump) => bump.accountId === account.id),
           now,
         ),
-      ),
+        active: routing.some(({ provider, stages, next }) =>
+          stages.length === 0
+            ? provider === account.provider && account.active
+            : next?.accountId === account.id,
+        ),
+      })),
     };
   }
 
   /** Daily rows for this week and the `weeks - 1` weeks before it. */
   history(weeks: number): SpendRow[] {
-    let first = this.calendar.weekOf(this.now());
-    const { nextFirstDay } = first;
-    for (let index = 1; index < weeks; index += 1)
+    const { first, last } = this.weeks(weeks);
+    return this.spend.rows(first.firstDay, last.nextFirstDay);
+  }
+
+  bumpHistory(weeks: number): Bump[] {
+    const { first, last } = this.weeks(weeks);
+    return this.spend.bumps(first.startsAt, last.endsAt);
+  }
+
+  private weeks(count: number): { first: Week; last: Week } {
+    const last = this.calendar.weekOf(this.now());
+    let first = last;
+    for (let index = 1; index < count; index += 1)
       first = this.calendar.weekOf(first.startsAt - 1);
-    return this.spend.rows(first.firstDay, nextFirstDay);
+    return { first, last };
+  }
+
+  private stagesOf(
+    provider: PoolProvider,
+    accounts: readonly Pick<Account, "id" | "priority" | "provider">[],
+  ): Stage[] | null {
+    return (
+      this.config.stages[provider] ??
+      defaultStages(
+        accounts.filter((account) => account.provider === provider),
+        (id) => this.config.weeklyCapsUsd[id] !== undefined,
+      )
+    );
+  }
+
+  /**
+   * Spend as a share of the cap without bumps. A bump raises only the last
+   * stage, so other accounts are still used before the extra money is.
+   */
+  private capShare(accountId: string, now: number): number | null {
+    const cap = this.config.weeklyCapsUsd[accountId];
+    if (cap === undefined) return null;
+    const totals = this.totals(accountId, this.calendar.weekOf(now));
+    return totals === null ? null : micros(totals.spentUsd / cap);
+  }
+
+  private routing(
+    provider: PoolProvider,
+    accounts: readonly AccountSummary[],
+    now: number,
+  ): ProviderRouting {
+    const stages = this.stagesOf(provider, accounts);
+    const ready = accounts
+      .filter((item) => item.provider === provider && item.status === "ready")
+      .map((item) => ({
+        account: item,
+        quota: { ...item, accountId: item.id },
+      }));
+    const [next] = placements(
+      stages ?? [],
+      ready,
+      (id) => this.capShare(id, now),
+      null,
+      now,
+    );
+    return {
+      provider,
+      stages: stages ?? [],
+      custom: this.config.stages[provider] !== undefined,
+      next:
+        stages === null || next === undefined
+          ? null
+          : { accountId: next.candidate.account.id, stage: next.stage },
+    };
   }
 
   registerRpc(listAccounts: () => Promise<AccountSummary[]>): void {
@@ -161,6 +306,14 @@ export class WeeklyCaps implements HubCaps {
         await this.setAccountCap(accountId, weeklyCapUsd);
         return null;
       },
+      "caps.bump": ({ accountId, usd, note }) => {
+        this.bump(accountId, usd, note);
+        return null;
+      },
+      "caps.setStages": async ({ provider, stages }) => {
+        await this.setStages(provider, stages);
+        return null;
+      },
       "caps.setPolicy": (input) => this.setPolicy(input),
     });
   }
@@ -168,14 +321,16 @@ export class WeeklyCaps implements HubCaps {
   private accountSpend(
     account: AccountSummary,
     rows: readonly SpendRow[],
+    bumps: readonly Bump[],
     now: number,
-  ): AccountSpend {
+  ): Omit<AccountSpend, "active"> {
+    const cap = this.config.weeklyCapsUsd[account.id] ?? null;
+    const bumpUsd = micros(sum(bumps, (bump) => bump.usd));
     return {
       accountId: account.id,
       provider: account.provider,
       label: account.label,
       enabled: account.enabled,
-      active: account.active,
       status: account.status,
       limits: account.limitWindows
         .filter(({ resetAt }) => resetAt === null || resetAt > now)
@@ -183,7 +338,10 @@ export class WeeklyCaps implements HubCaps {
           windowMinutes,
           utilization,
         })),
-      weeklyCapUsd: this.config.weeklyCapsUsd[account.id] ?? null,
+      weeklyCapUsd: cap,
+      bumps: bumps.map(({ at, usd, note }) => ({ at, usd, note })),
+      bumpUsd,
+      effectiveCapUsd: cap === null ? null : micros(cap + bumpUsd),
       spentUsd: sum(rows, (row) => row.usd),
       cappedUntil: this.cappedUntil(account.id, now),
       tokens: {
@@ -208,7 +366,7 @@ export class WeeklyCaps implements HubCaps {
       const now = this.now();
       const wasCapped = this.cappedUntil(account.id, now) !== null;
       this.spend.record(this.calendar.dayOf(now), account, usage);
-      this.spentThisWeek.delete(account.id);
+      this.thisWeek.delete(account.id);
       if (wasCapped || this.cappedUntil(account.id, now) === null) return;
       this.bb.log.info(
         `Account Pooler ${account.provider} account ${account.id} reached its weekly cap.`,
@@ -226,17 +384,27 @@ export class WeeklyCaps implements HubCaps {
     );
   }
 
-  private spentUsd(accountId: string, week: Week): number {
-    const known = this.spentThisWeek.get(accountId);
-    if (known?.firstDay === week.firstDay) return known.usd;
-    const total = sum(
-      this.spend.rows(week.firstDay, week.nextFirstDay, accountId),
-      (row) => row.usd,
-    );
-    // Whole millionths, because 0.1 + 0.7 is below a cap of 0.8.
-    const usd = Math.round(total * 1_000_000) / 1_000_000;
-    this.spentThisWeek.set(accountId, { firstDay: week.firstDay, usd });
-    return usd;
+  /** Null when they cannot be read: accounting must not stop requests. */
+  private totals(accountId: string, week: Week): WeekTotals | null {
+    const known = this.thisWeek.get(accountId);
+    if (known?.firstDay === week.firstDay) return known;
+    try {
+      const rows = this.spend.rows(week.firstDay, week.nextFirstDay, accountId);
+      const bumps = this.spend.bumps(week.startsAt, week.endsAt);
+      const totals = {
+        firstDay: week.firstDay,
+        spentUsd: micros(sum(rows, (row) => row.usd)),
+        bumpUsd: sum(
+          bumps.filter((bump) => bump.accountId === accountId),
+          (bump) => bump.usd,
+        ),
+      };
+      this.thisWeek.set(accountId, totals);
+      return totals;
+    } catch (error) {
+      this.warn("read", error);
+      return null;
+    }
   }
 
   /** One change at a time, so that two edits at once both survive. */
@@ -246,7 +414,7 @@ export class WeeklyCaps implements HubCaps {
       await this.bb.storage.kv.set(CONFIG_KEY, config);
       this.config = config;
       this.calendar = new WeekCalendar(config.timeZone, config.weekStartsOn);
-      this.spentThisWeek.clear();
+      this.thisWeek.clear();
       this.publishChange();
     });
     this.saving = saved.catch(() => undefined);

@@ -19,6 +19,7 @@ export function errorText(error: unknown): string {
 export function useSpendReport(): {
   report: SpendReport | null;
   error: string | null;
+  refresh: () => Promise<void>;
 } {
   const rpc = useRpc<typeof spendRpcContract>();
   const [report, setReport] = useState<SpendReport | null>(null);
@@ -44,7 +45,7 @@ export function useSpendReport(): {
     };
   }, [refresh]);
   useRealtime(CAPS_CHANGED, () => void refresh());
-  return { report, error };
+  return { report, error, refresh };
 }
 
 export function formatUsd(value: number): string {
@@ -54,21 +55,49 @@ export function formatUsd(value: number): string {
   }).format(value);
 }
 
-export function formatWeekEnd(report: SpendReport): string {
+/** A time of this week, in the time zone of the caps. */
+export function formatTime(time: number, report: SpendReport): string {
   return new Intl.DateTimeFormat(undefined, {
     weekday: "short",
     hour: "numeric",
     minute: "2-digit",
     timeZone: report.policy.timeZone,
     timeZoneName: "short",
-  }).format(report.weekEndsAt);
+  }).format(time);
 }
 
 export function spendLabel(account: AccountSpend): string {
   const spent = formatUsd(account.spentUsd);
-  return account.weeklyCapUsd === null
+  return account.effectiveCapUsd === null
     ? spent
-    : `${spent} of ${formatUsd(account.weeklyCapUsd)}`;
+    : `${spent} of ${formatUsd(account.effectiveCapUsd)}`;
+}
+
+const MINUTES_PER_DAY = 1_440;
+
+function limitLabel({
+  windowMinutes,
+  utilization,
+}: AccountSpend["limits"][number]): string | null {
+  if (utilization === null || windowMinutes === null) return null;
+  const window =
+    windowMinutes % MINUTES_PER_DAY === 0
+      ? `${windowMinutes / MINUTES_PER_DAY}d`
+      : `${Math.round(windowMinutes / 60)}h`;
+  return `${window} ${Math.round(utilization * 100)}%`;
+}
+
+/** How full the account is by each measure that a stage looks at. */
+export function usageLabels(account: AccountSpend): string[] {
+  const { weeklyCapUsd: cap, spentUsd } = account;
+  return [
+    ...(cap === null ? [] : [`${Math.round((spentUsd / cap) * 100)}% of cap`]),
+    ...limitLabels(account),
+  ];
+}
+
+export function limitLabels(account: AccountSpend): string[] {
+  return account.limits.map(limitLabel).filter((item) => item !== null);
 }
 
 /** Why the number can be off, or null when every request was fully counted. */
@@ -91,11 +120,9 @@ export function CapBar({
   account: AccountSpend;
   className?: string;
 }) {
-  if (account.weeklyCapUsd === null) return null;
-  const percent = Math.min(
-    100,
-    (account.spentUsd / account.weeklyCapUsd) * 100,
-  );
+  const { spentUsd, effectiveCapUsd: cap } = account;
+  if (cap === null) return null;
+  const percent = Math.min(100, (spentUsd / cap) * 100);
   return (
     <div
       role="progressbar"

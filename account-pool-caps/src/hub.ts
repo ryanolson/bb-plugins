@@ -1267,8 +1267,10 @@ export class AccountPoolHub {
     const accepted = usable.filter(
       ({ quota }) => !isQuotaExhausted(quota, family, now),
     );
+    const { caps } = this.options; // [weekly-caps]
+    const tiers = caps.tiers(provider, accounts, accepted, family, now); // [weekly-caps]
     const eligible =
-      [included, accepted].find((tier) =>
+      (tiers ?? [included, accepted]).find((tier) => // [weekly-caps]
         tier.some(
           (candidate) =>
             isOpen(candidate) &&

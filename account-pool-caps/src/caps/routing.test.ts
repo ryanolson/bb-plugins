@@ -15,7 +15,7 @@ import { spendReportMethod, spendReportSchema } from "./contract.js";
 import { WEEKLY_CAP_REASON, WeeklyCaps } from "./weekly-caps.js";
 
 const NOW = Date.parse("2026-12-26T18:00:00Z");
-const WEEK_END = Date.parse("2026-12-28T07:00:00Z");
+const WEEK_END = Date.parse("2026-12-28T08:00:00Z");
 const OPUS_OUTPUT_USD = 20;
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -195,6 +195,7 @@ describe("weekly caps in the hub", () => {
 
   it("moves new and pinned conversations to the next account at the cap", async () => {
     const pool = await createPool({ accounts: 3 });
+    await pool.cli("caps", "config", "--pinned-conversations", "move");
     await pool.setCap(pool.ids[0]!, 2);
     await finish(await pool.ask("a"));
     await finish(await pool.ask("a"));
@@ -215,7 +216,7 @@ describe("weekly caps in the hub", () => {
     const pool = await createPool({ accounts: 1 });
     await pool.setCap(pool.ids[0]!, 1);
     await finish(await pool.ask("a"));
-    expect((await pool.ask("a")).status).toBe(429);
+    expect((await pool.ask("b")).status).toBe(429);
     // These store the account's quota again, which must not keep the cap.
     await pool.host.harness.behavior.callRpc("account.refreshUsage", {
       accountId: pool.ids[0]!,
@@ -232,8 +233,8 @@ describe("weekly caps in the hub", () => {
     const pool = await createPool({});
     for (const id of pool.ids) await pool.setCap(id, 1);
     await finish(await pool.ask("a"));
-    await finish(await pool.ask("a"));
-    const refused = await pool.ask("a");
+    await finish(await pool.ask("b"));
+    const refused = await pool.ask("c");
     expect(refused.status).toBe(429);
     expect(Number(refused.headers.get("retry-after"))).toBe(
       (WEEK_END - NOW) / 1_000,
@@ -244,15 +245,14 @@ describe("weekly caps in the hub", () => {
 
     pool.advanceTo(WEEK_END);
     expect(await pool.retry()).toEqual({ kind: "ready" });
-    await finish(await pool.ask("a"));
+    await finish(await pool.ask("d"));
     expect((await pool.report()).accounts.map((item) => item.spentUsd)).toEqual(
-      [0, 1],
+      [1, 0],
     );
   });
 
   it("keeps pinned conversations on a capped account under `finish`", async () => {
     const pool = await createPool({});
-    await pool.cli("caps", "config", "--pinned-conversations", "finish");
     await pool.setCap(pool.ids[0]!, 1);
     await finish(await pool.ask("a"));
     await finish(await pool.ask("b"));
@@ -262,7 +262,6 @@ describe("weekly caps in the hub", () => {
 
   it("ends that stay once the conversation was idle past the pin lifetime", async () => {
     const pool = await createPool({});
-    await pool.cli("caps", "config", "--pinned-conversations", "finish");
     await pool.setCap(pool.ids[0]!, 1);
     await finish(await pool.ask("a"));
     pool.advanceTo(NOW + 66 * 60 * 1_000);
@@ -272,7 +271,6 @@ describe("weekly caps in the hub", () => {
 
   it("sends the subagents of a pinned conversation elsewhere under `finish`", async () => {
     const pool = await createPool({});
-    await pool.cli("caps", "config", "--pinned-conversations", "finish");
     await pool.setCap(pool.ids[0]!, 1);
     await finish(await pool.ask("a"));
     await finish(await pool.ask("child", "/v1/messages", "a"));
@@ -337,7 +335,7 @@ describe("weekly caps in the hub", () => {
     pool.advanceTo(NOW + 24 * 60 * 60 * 1_000);
     usd = 0.7;
     await finish(await pool.ask("a"));
-    expect((await pool.ask("a")).status).toBe(429);
+    expect((await pool.ask("b")).status).toBe(429);
   });
 
   it("leaves limits out of the report once they were reset", async () => {
@@ -450,6 +448,189 @@ describe("weekly caps in the hub", () => {
   });
 });
 
+/** A reply with the use of the account's five-hour window, 0 to 1. */
+function limitedReply(usd: number, utilization: number): Response {
+  return new Response(claudeEvents(usd), {
+    headers: {
+      ...EVENT_STREAM.headers,
+      "anthropic-ratelimit-unified-5h-utilization": String(utilization),
+      "anthropic-ratelimit-unified-5h-reset": String(NOW / 1_000 + 3_600),
+      "anthropic-ratelimit-unified-5h-status": "allowed",
+    },
+  });
+}
+
+describe("stages", () => {
+  const next = async (pool: Awaited<ReturnType<typeof createPool>>) =>
+    (await pool.report()).routing[0]?.next;
+
+  it("fills the capped account to 90%, the others to 75%, then the capped one to its cap", async () => {
+    let usd = 8.9;
+    let used = 0.74;
+    const pool = await createPool({
+      reply: (key) =>
+        key === "key-1" ? claudeReply(usd) : limitedReply(0, used),
+    });
+    const [capped, other] = pool.ids;
+    await pool.setCap(capped!, 10);
+    let session = 0;
+    const askNew = async () => {
+      session += 1;
+      await finish(await pool.ask(`new-${session}`));
+      return pool.served.at(-1);
+    };
+    expect(await askNew()).toBe("key-1");
+    usd = 0.1;
+    expect(await next(pool)).toEqual({ accountId: capped, stage: 0 });
+    expect(await askNew()).toBe("key-1");
+    expect(await next(pool)).toEqual({ accountId: other, stage: 1 });
+    expect(await askNew()).toBe("key-2");
+    used = 0.75;
+    expect(await askNew()).toBe("key-2");
+    expect(await next(pool)).toEqual({ accountId: capped, stage: 2 });
+    usd = 1;
+    expect(await askNew()).toBe("key-1");
+    // Capped, and the other account is past its stage: it still serves.
+    expect(await next(pool)).toEqual({ accountId: other, stage: null });
+    expect(await askNew()).toBe("key-2");
+
+    await pool.cli("caps", "bump", capped!, "--usd", "5", "--note", "launch");
+    expect(await next(pool)).toEqual({ accountId: capped, stage: 2 });
+    expect(await askNew()).toBe("key-1");
+
+    pool.advanceTo(WEEK_END);
+    expect(await next(pool)).toEqual({ accountId: capped, stage: 0 });
+    expect(await askNew()).toBe("key-1");
+    expect((await pool.report()).accounts[0]).toMatchObject({
+      weeklyCapUsd: 10,
+      bumpUsd: 0,
+      effectiveCapUsd: 10,
+      bumps: [],
+    });
+    expect(await pool.cli("caps", "bumps")).toContain("No bumps recorded.");
+    expect(await pool.cli("caps", "bumps", "--weeks", "2")).toContain(
+      `${new Date(NOW).toISOString()}\tAccount 1\t$5.00\tlaunch`,
+    );
+  });
+
+  it("uses the other accounts before the money that a bump adds", async () => {
+    const pool = await createPool({ reply: () => claudeReply(9) });
+    await pool.setCap(pool.ids[0]!, 10);
+    await pool.cli("caps", "bump", pool.ids[0]!, "--usd", "90");
+    await finish(await pool.ask("a"));
+    await finish(await pool.ask("b"));
+    expect(pool.served).toEqual(["key-1", "key-2"]);
+  });
+
+  it("keeps a running conversation where it is when a stage is full", async () => {
+    const pool = await createPool({ reply: () => claudeReply(9.5) });
+    await pool.setCap(pool.ids[0]!, 10);
+    await finish(await pool.ask("a"));
+    await finish(await pool.ask("b"));
+    await finish(await pool.ask("a"));
+    expect(pool.served).toEqual(["key-1", "key-2", "key-1"]);
+  });
+
+  it("fails over in the order of the stages", async () => {
+    const pool = await createPool({
+      accounts: 3,
+      reply: (key) =>
+        key === "key-3"
+          ? new Response("{}", {
+              status: 429,
+              headers: { "anthropic-ratelimit-unified-5h-status": "rejected" },
+            })
+          : claudeReply(1),
+    });
+    const [first, second, third] = pool.ids;
+    await pool.cli(
+      ...["caps", "stages", "claude"],
+      ...[`${third}:50`, `${second},${first}`],
+    );
+    await finish(await pool.ask("a"));
+    expect(pool.served).toEqual(["key-3", "key-2"]);
+  });
+
+  it("fills a stage in its own order, and returns to it after a reset", async () => {
+    let used = 0.8;
+    const pool = await createPool({
+      accounts: 3,
+      reply: (key) =>
+        key === "key-2" ? limitedReply(1, used) : limitedReply(1, 0.1),
+    });
+    const [first, second, third] = pool.ids;
+    await pool.host.harness.behavior.callRpc("caps.setStages", {
+      provider: "claude",
+      stages: [{ accountIds: [second, third], untilPercent: 60 }],
+    });
+    for (const session of ["a", "b", "c"])
+      await finish(await pool.ask(session));
+    expect(pool.served).toEqual(["key-2", "key-3", "key-3"]);
+    pool.advanceTo(NOW + 3_601_000);
+    used = 0.1;
+    await finish(await pool.ask("d"));
+    expect(pool.served.at(-1)).toBe("key-2");
+
+    // No stage names the first account, so it only serves when they cannot.
+    for (const id of [second, third])
+      await pool.host.harness.behavior.callRpc("account.disable", { id });
+    await finish(await pool.ask("e"));
+    expect(pool.served.at(-1)).toBe("key-1");
+    expect(await next(pool)).toEqual({ accountId: first, stage: null });
+  });
+
+  it("goes back to the default stages, and to none without a cap", async () => {
+    const pool = await createPool({});
+    const [first, second] = pool.ids;
+    const routing = async () => (await pool.report()).routing[0];
+    expect(await routing()).toEqual({
+      provider: "claude",
+      stages: [],
+      custom: false,
+      next: null,
+    });
+    await pool.cli("caps", "stages", "claude", `${second}:40`);
+    expect(await routing()).toMatchObject({
+      custom: true,
+      stages: [{ accountIds: [second], untilPercent: 40 }],
+    });
+    await pool.setCap(first!, 5);
+    await pool.cli("caps", "stages", "claude", "--default");
+    expect(await routing()).toMatchObject({
+      custom: false,
+      stages: [
+        { accountIds: [first], untilPercent: 90 },
+        { accountIds: [second], untilPercent: 75 },
+        { accountIds: [first], untilPercent: null },
+      ],
+    });
+  });
+});
+
+describe("bumps", () => {
+  it("takes back a bump, but not more than was bumped", async () => {
+    const pool = await createPool({ accounts: 1 });
+    const [id] = pool.ids;
+    const bump = (usd: number) =>
+      pool.host.harness.behavior.callRpc("caps.bump", {
+        accountId: id,
+        usd,
+        note: null,
+      });
+    await expect(bump(5)).rejects.toThrow("no weekly cap");
+    await pool.setCap(id!, 10);
+    await bump(500);
+    await bump(-450);
+    await expect(bump(-51)).rejects.toThrow("$50.00");
+    expect((await pool.report()).accounts[0]).toMatchObject({
+      weeklyCapUsd: 10,
+      bumpUsd: 50,
+      effectiveCapUsd: 60,
+      bumps: [{ usd: 500 }, { usd: -450 }],
+    });
+  });
+});
+
 describe("bb pool caps", () => {
   it("sets, shows and removes a cap, and lists recorded tokens", async () => {
     const pool = await createPool({ accounts: 1 });
@@ -484,7 +665,7 @@ describe("bb pool caps", () => {
     expect(restarted.policy()).toEqual({
       timeZone: "UTC",
       weekStartsOn: "sunday",
-      pinnedConversations: "move",
+      pinnedConversations: "finish",
     });
   });
 
@@ -495,12 +676,21 @@ describe("bb pool caps", () => {
     [["caps", "set", "ID"]],
     [["caps", "config", "--time-zone", "Mars/Base"]],
     [["caps", "config"]],
+    [["caps", "bump", "ID", "--usd", "5"]],
+    [["caps", "bump", "ID", "--usd", "0"]],
+    [["caps", "stages", "claude"]],
+    [["caps", "stages", "codex", "ID"]],
+    [["caps", "stages", "claude", "ID:0"]],
+    [["caps", "stages", "claude", "ID:101"]],
+    [["caps", "stages", "claude", "ID", "--default"]],
   ])("refuses %j", async (args) => {
     const pool = await createPool({ accounts: 1 });
     const result = await pool.host.harness.behavior.runCli(
-      args.map((arg) => (arg === "ID" ? pool.ids[0]! : arg)),
+      args.map((arg) => arg.replace("ID", pool.ids[0]!)),
     );
     expect(result.exitCode).not.toBe(0);
-    expect((await pool.report()).accounts[0]?.weeklyCapUsd).toBeNull();
+    const { accounts, routing } = await pool.report();
+    expect(accounts[0]?.weeklyCapUsd).toBeNull();
+    expect(routing[0]?.custom).toBe(false);
   });
 });

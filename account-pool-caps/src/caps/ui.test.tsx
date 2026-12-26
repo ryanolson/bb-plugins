@@ -21,6 +21,9 @@ function account(overrides: Partial<AccountSpend> = {}): AccountSpend {
     status: "ready",
     limits: [{ windowMinutes: 300, utilization: 0.21 }],
     weeklyCapUsd: 100,
+    bumps: [],
+    bumpUsd: 0,
+    effectiveCapUsd: 100,
     spentUsd: 25,
     cappedUntil: null,
     tokens: { input: 1, cacheRead: 2, cacheWrite: 3, output: 4 },
@@ -31,8 +34,27 @@ function account(overrides: Partial<AccountSpend> = {}): AccountSpend {
   };
 }
 
-function report(accounts: AccountSpend[]): SpendReport {
+const FIRST = account().accountId;
+const SECOND = "22222222-2222-4222-8222-222222222222";
+
+function report(
+  accounts: AccountSpend[],
+  routing: Partial<SpendReport["routing"][number]> = {},
+): SpendReport {
   return {
+    routing: [
+      {
+        provider: "claude",
+        custom: false,
+        stages: [
+          { accountIds: [FIRST], untilPercent: 90 },
+          { accountIds: [SECOND], untilPercent: 75 },
+          { accountIds: [FIRST], untilPercent: null },
+        ],
+        next: { accountId: FIRST, stage: 0 },
+        ...routing,
+      },
+    ],
     weekStartsAt: Date.parse("2026-12-21T07:00:00Z"),
     weekEndsAt: Date.parse("2026-12-28T07:00:00Z"),
     policy: {
@@ -45,7 +67,7 @@ function report(accounts: AccountSpend[]): SpendReport {
 }
 
 const CAPPED = account({
-  accountId: "22222222-2222-4222-8222-222222222222",
+  accountId: SECOND,
   label: "Second",
   active: false,
   status: "exhausted",
@@ -75,7 +97,7 @@ describe("sidebar footer", () => {
       },
     );
     await waitFor(() => view.getByText("$25.00 of $100.00"));
-    view.getByText("Active");
+    view.getByText("Active, stage 1");
     view.getByText("5h 21%");
     view.getByText("$101.50 of $100.00");
     view.getByText("Weekly cap reached");
@@ -92,72 +114,194 @@ describe("sidebar footer", () => {
 describe("weekly caps settings", () => {
   const section = app.settingsSections.find(({ id }) => id === "weekly-caps");
 
-  function renderSettings(
-    setAccount = vi.fn((_input: unknown): null | Promise<null> => null),
+  async function renderSettings(
+    options: {
+      report?: SpendReport;
+      rpc?: Record<string, (input: unknown) => unknown>;
+    } = {},
   ) {
     if (section === undefined) throw new Error("No settings section.");
+    const calls: [string, unknown][] = [];
+    const record = (method: string) => (input: unknown) => {
+      calls.push([method, input]);
+      return options.rpc?.[method]?.(input) ?? null;
+    };
     const view = renderSlot(
       section,
       {},
       {
         rpc: {
-          [spendReportMethod]: () => report([account(), CAPPED]),
-          "caps.setAccount": setAccount,
+          [spendReportMethod]: () =>
+            options.report ?? report([account(), CAPPED]),
+          "caps.setAccount": record("caps.setAccount"),
+          "caps.setStages": record("caps.setStages"),
+          "caps.setPolicy": record("caps.setPolicy"),
+          "caps.bump": record("caps.bump"),
         },
       },
     );
-    return { view, setAccount };
+    await waitFor(() => view.getByText("Claude caps and stages"));
+    const type = (label: string, value: string) => {
+      const input = view.getByLabelText(label);
+      fireEvent.change(input, { target: { value } });
+      fireEvent.blur(input);
+      return input;
+    };
+    const press = (name: string) =>
+      fireEvent.click(view.getByRole("button", { name }));
+    return { view, calls, type, press };
   }
 
+  const CAP_FIELD = "Weekly cap for First in US dollars";
+
   it("saves an amount, and removes the cap when the field is cleared", async () => {
-    const { view, setAccount } = renderSettings();
-    const input = await waitFor(() =>
-      view.getByLabelText("Weekly cap for First in US dollars"),
-    );
-    fireEvent.change(input, { target: { value: "40" } });
-    fireEvent.blur(input);
-    await waitFor(() => expect(setAccount).toHaveBeenCalledTimes(1));
-    fireEvent.change(input, { target: { value: "" } });
-    fireEvent.blur(input);
-    await waitFor(() => expect(setAccount).toHaveBeenCalledTimes(2));
-    expect(setAccount.mock.calls.map(([input]) => input)).toEqual([
-      { accountId: account().accountId, weeklyCapUsd: 40 },
-      { accountId: account().accountId, weeklyCapUsd: null },
+    const { view, calls, type } = await renderSettings();
+    type(CAP_FIELD, "40");
+    await waitFor(() => expect(calls).toHaveLength(1));
+    type(CAP_FIELD, "");
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls).toEqual([
+      ["caps.setAccount", { accountId: FIRST, weeklyCapUsd: 40 }],
+      ["caps.setAccount", { accountId: FIRST, weeklyCapUsd: null }],
     ]);
     view.getByText("2 of 5 requests ended before their final usage");
   });
 
   it("keeps an amount typed while the previous one is being saved", async () => {
     let finishSave = () => {};
-    const { view, setAccount } = renderSettings(
-      vi.fn(
-        () =>
+    const { view, calls, type } = await renderSettings({
+      rpc: {
+        "caps.setAccount": () =>
           new Promise<null>((resolve) => {
             finishSave = () => resolve(null);
           }),
-      ),
-    );
-    const input = await waitFor(() =>
-      view.getByLabelText("Weekly cap for First in US dollars"),
-    );
-    fireEvent.change(input, { target: { value: "50" } });
-    fireEvent.blur(input);
-    await waitFor(() => expect(setAccount).toHaveBeenCalledTimes(1));
+      },
+    });
+    const input = type(CAP_FIELD, "50");
+    await waitFor(() => expect(calls).toHaveLength(1));
     fireEvent.change(input, { target: { value: "20" } });
     await act(async () => finishSave());
-    expect(input).toHaveProperty("value", "20");
+    expect(view.getByLabelText(CAP_FIELD)).toHaveProperty("value", "20");
     fireEvent.blur(input);
-    await waitFor(() => expect(setAccount).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(calls).toHaveLength(2));
   });
 
-  it("rejects an amount that is not above zero", async () => {
-    const { view, setAccount } = renderSettings();
-    const input = await waitFor(() =>
-      view.getByLabelText("Weekly cap for First in US dollars"),
-    );
-    fireEvent.change(input, { target: { value: "0" } });
-    fireEvent.blur(input);
+  it.each([
+    [CAP_FIELD, "0"],
+    ["Percentage of stage 1", "101"],
+    ["Time zone of the week", "Mars/Base"],
+  ])("refuses %s set to %s", async (label, value) => {
+    const { view, calls, type } = await renderSettings();
+    type(label, value);
     await waitFor(() => view.getByRole("alert"));
-    expect(setAccount).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
+  });
+
+  it("shows where new conversations go, and what a bump adds", async () => {
+    const { view } = await renderSettings({
+      report: report([
+        account({
+          bumpUsd: 50,
+          effectiveCapUsd: 150,
+          bumps: [
+            { at: Date.parse("2026-12-22T20:00:00Z"), usd: 50, note: "launch" },
+          ],
+        }),
+        CAPPED,
+      ]),
+    });
+    view.getByText("New conversations go to First: stage 1.");
+    view.getByText("$25.00 of $150.00 this week");
+    view.getByText(/Cap \$100\.00 \+ bumps \$50\.00 = \$150\.00 until Mon/u);
+    view.getByText("+$50.00");
+    view.getByText("launch");
+  });
+
+  it("adds a bump with a note, and shows why one is refused", async () => {
+    let refuse = true;
+    const { view, calls, press } = await renderSettings({
+      rpc: {
+        "caps.bump": () => {
+          if (refuse) throw new Error("Too much.");
+          return null;
+        },
+      },
+    });
+    press("Bump the cap of First");
+    fireEvent.change(view.getByLabelText("Bump for First in US dollars"), {
+      target: { value: "500" },
+    });
+    fireEvent.change(view.getByLabelText("Note for the bump of First"), {
+      target: { value: " launch " },
+    });
+    press("Add bump");
+    await waitFor(() => view.getByText("Too much."));
+    refuse = false;
+    press("Add bump");
+    await waitFor(() =>
+      expect(view.queryByLabelText("Bump for First in US dollars")).toBeNull(),
+    );
+    expect(calls[1]).toEqual([
+      "caps.bump",
+      { accountId: FIRST, usd: 500, note: "launch" },
+    ]);
+  });
+
+  it("changes the percentage, the order and the accounts of the stages", async () => {
+    const { calls, type, press } = await renderSettings();
+    const saved = async (count: number) => {
+      await waitFor(() => expect(calls).toHaveLength(count));
+      return calls.at(-1)?.[1];
+    };
+    const stages = report([]).routing[0]!.stages;
+    type("Percentage of stage 2", "60");
+    expect(await saved(1)).toEqual({
+      provider: "claude",
+      stages: [stages[0], { ...stages[1], untilPercent: 60 }, stages[2]],
+    });
+    press("Move stage 2 up");
+    expect(await saved(2)).toEqual({
+      provider: "claude",
+      stages: [stages[1], stages[0], stages[2]],
+    });
+    press("Remove Second in stage 2");
+    expect(await saved(3)).toEqual({
+      provider: "claude",
+      stages: [stages[0], { ...stages[1], accountIds: [] }, stages[2]],
+    });
+    press("Add stage");
+    expect(await saved(4)).toEqual({
+      provider: "claude",
+      stages: [...stages, { accountIds: [], untilPercent: null }],
+    });
+  });
+
+  it("orders the accounts of one stage, and goes back to the default", async () => {
+    const { calls, press } = await renderSettings({
+      report: report([account(), CAPPED], {
+        custom: true,
+        stages: [{ accountIds: [FIRST, SECOND], untilPercent: 50 }],
+      }),
+    });
+    press("Move Second in stage 1 up");
+    await waitFor(() => expect(calls).toHaveLength(1));
+    press("Use the default stages");
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls.map(([, input]) => input)).toEqual([
+      {
+        provider: "claude",
+        stages: [{ accountIds: [SECOND, FIRST], untilPercent: 50 }],
+      },
+      { provider: "claude", stages: null },
+    ]);
+  });
+
+  it("names the accounts that no stage uses", async () => {
+    const { view } = await renderSettings({
+      report: report([account(), CAPPED], {
+        stages: [{ accountIds: [FIRST], untilPercent: null }],
+      }),
+    });
+    view.getByText("In no stage, so used last: Second");
   });
 });

@@ -30,6 +30,15 @@ const rowSchema = z.object({
   incomplete: z.number(),
 });
 
+const bumpRowSchema = z.object({
+  accountId: z.string(),
+  usd: z.number(),
+  at: z.number(),
+  note: z.string().nullable(),
+});
+
+export type Bump = z.infer<typeof bumpRowSchema>;
+
 export interface SpendRow {
   day: string;
   accountId: string;
@@ -61,7 +70,14 @@ export class SpendStore {
       requests INTEGER NOT NULL DEFAULT 0,
       incomplete INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (day, account_id, model, rate)
-    ) WITHOUT ROWID`);
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS caps_bumps (
+      id INTEGER PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      usd REAL NOT NULL,
+      at INTEGER NOT NULL,
+      note TEXT
+    )`);
   }
 
   record(
@@ -115,6 +131,26 @@ export class SpendStore {
         );
       }
     })();
+  }
+
+  addBump({ accountId, usd, at, note }: Bump): void {
+    this.db
+      .prepare(
+        "INSERT INTO caps_bumps (account_id, usd, at, note) VALUES (?, ?, ?, ?)",
+      )
+      .run(accountId, usd, at, note);
+  }
+
+  /** Bumps made from `from` up to, but not including, `to`, oldest first. */
+  bumps(from: number, to: number): Bump[] {
+    return z.array(bumpRowSchema).parse(
+      this.db
+        .prepare(
+          `SELECT account_id AS accountId, usd, at, note FROM caps_bumps
+             WHERE at >= ? AND at < ? ORDER BY id`,
+        )
+        .all(from, to),
+    );
   }
 
   /** Rows from `firstDay` up to, but not including, `endDay`. */
