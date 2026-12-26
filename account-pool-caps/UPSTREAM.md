@@ -19,9 +19,9 @@ Our code lives in `src/caps/`. Every line it needs in an upstream file carries t
 | `src/hub.ts` | import, `HubOptions`, `createHub` | Takes the `caps` option. The default does nothing. |
 | `src/hub.ts` | `cappedQuota()`, new | Reads a quota and marks it restricted while the account is capped. The result is never stored. |
 | `src/hub.ts` | `status()` | Reads the quota through `cappedQuota()`, so a capped account shows as exhausted with a reset time. |
-| `src/hub.ts` | `eligibility()`, `select()` | Reads the quota through `cappedQuota()`, so no conversation is routed to a capped account. `select()` passes the account the conversation is pinned to. |
+| `src/hub.ts` | `eligibility()`, `select()` | Reads the quota through `cappedQuota()`, so a capped account takes no conversation, except a pinned one under `finish`. `select()` passes the account the conversation is pinned to. |
 | `src/hub.ts` | `pinnedAccount()`, new | Finds that pin. Only the `finish` setting uses it. |
-| `src/hub.ts` | `evaluateAccountAvailability()` | Adds the end of the week to the retry time, and counts a cap as used-up quota. |
+| `src/hub.ts` | `evaluateAccountAvailability()` | Adds the end of the week to the retry time, also when the provider's own limit has no known end, and counts a cap as used-up quota. |
 | `src/hub.ts` | end of `forward()` | Passes the response through `caps.meter()`, which counts its tokens. |
 | `src/server.ts` | after the quota store, `createHub()`, `registerPoolCli()` | Creates the caps, passes them on, and registers their RPC methods. |
 | `src/cli.ts` | `registerPoolCli()` | Adds the `caps` and `spend` commands. |

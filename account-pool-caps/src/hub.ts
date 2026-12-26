@@ -1104,7 +1104,7 @@ export class AccountPoolHub {
       threshold,
       now,
       isUnattempted,
-      this.pinnedAccount([affinityKey, parentAffinityKey], now), // [weekly-caps]
+      this.pinnedAccount(affinityKey, now), // [weekly-caps]
     );
     const pinnable = eligible === usable ? usable : accepted;
     const unattempted = eligible.filter(isUnattempted);
@@ -1286,19 +1286,12 @@ export class AccountPoolHub {
   }
 
   // [weekly-caps] The account that select() keeps this conversation on.
-  private pinnedAccount(
-    affinityKeys: readonly (string | null)[],
-    now: number,
-  ): string | null {
-    for (const key of affinityKeys) {
-      const binding = key === null ? undefined : this.affinityBindings.get(key);
-      if (
-        binding !== undefined &&
-        now - binding.lastUsedAt < AFFINITY_IDLE_TTL_MS
-      )
-        return binding.accountId;
-    }
-    return null;
+  private pinnedAccount(key: string | null, now: number): string | null {
+    const binding = key === null ? undefined : this.affinityBindings.get(key);
+    return binding !== undefined &&
+      now - binding.lastUsedAt < AFFINITY_IDLE_TTL_MS
+      ? binding.accountId
+      : null;
   }
 
   private coolingDown(accountId: string, now: number): boolean {
@@ -1685,21 +1678,22 @@ export class AccountPoolHub {
       const quota = this.options.quotas.get(account.id);
       if (quota.error !== null) continue;
       usable += 1;
-      if (isUsageRestricted(quota, now)) {
+      const cappedUntil = this.options.caps.cappedUntil(account.id, now); // [weekly-caps]
+      // [weekly-caps] A cap has a known end, also when the provider's limit has none.
+      if (cappedUntil === null && isUsageRestricted(quota, now)) {
         unknown = true;
         continue;
       }
       const exhausted =
         isQuotaExhausted(quota, family, now) && !hasExtraUsage(quota);
-      const cappedUntil = this.options.caps.cappedUntil(account.id, now); // [weekly-caps]
       if (!exhausted && cappedUntil === null) quotaExhausted = false; // [weekly-caps]
       const resetAt = exhausted ? blockingResetAt(quota, family, now) : now;
-      if (resetAt === null) {
+      if (resetAt === null && cappedUntil === null) { // [weekly-caps]
         unknown = true;
         continue;
       }
       const availableAt = Math.max(
-        resetAt,
+        resetAt ?? now, // [weekly-caps]
         quota.heldUntil ?? 0,
         cappedUntil ?? 0, // [weekly-caps]
       );

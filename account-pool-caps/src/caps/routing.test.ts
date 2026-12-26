@@ -24,19 +24,22 @@ afterEach(async () => {
 });
 
 /** A Claude reply that costs `usd` at Opus 5.6 output prices. */
-function claudeReply(usd: number): Response {
+function claudeEvents(usd: number): string {
   const usage = {
     input_tokens: 0,
     output_tokens: (usd / OPUS_OUTPUT_USD) * 1_000_000,
   };
-  return new Response(
-    [
-      `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { model: "claude-opus-5-6", usage: { input_tokens: 0, output_tokens: 1 } } })}\n\n`,
-      `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", usage })}\n\n`,
-      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
-    ].join(""),
-    { headers: { "content-type": "text/event-stream" } },
-  );
+  return [
+    `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { model: "claude-opus-5-6", usage: { input_tokens: 0, output_tokens: 1 } } })}\n\n`,
+    `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", usage })}\n\n`,
+    'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+  ].join("");
+}
+
+const EVENT_STREAM = { headers: { "content-type": "text/event-stream" } };
+
+function claudeReply(usd: number): Response {
+  return new Response(claudeEvents(usd), EVENT_STREAM);
 }
 
 async function createPool(options: {
@@ -133,7 +136,7 @@ async function createPool(options: {
       if (found === undefined) throw new Error(`No account ${id}`);
       return found;
     },
-    ask: (session: string, route = "/v1/messages") =>
+    ask: (session: string, route = "/v1/messages", parent?: string) =>
       behavior.fetchHttp("POST", route, {
         headers: {
           authorization: `Bearer ${token}`,
@@ -141,7 +144,12 @@ async function createPool(options: {
         },
         body: JSON.stringify({
           model: "claude-opus-5-6",
-          metadata: { user_id: JSON.stringify({ session_id: session }) },
+          metadata: {
+            user_id: JSON.stringify({
+              session_id: session,
+              parent_session_id: parent,
+            }),
+          },
         }),
       }),
     cli: async (...args: string[]) => {
@@ -262,6 +270,96 @@ describe("weekly caps in the hub", () => {
     expect(pool.served).toEqual(["key-1", "key-2"]);
   });
 
+  it("sends the subagents of a pinned conversation elsewhere under `finish`", async () => {
+    const pool = await createPool({});
+    await pool.cli("caps", "config", "--pinned-conversations", "finish");
+    await pool.setCap(pool.ids[0]!, 1);
+    await finish(await pool.ask("a"));
+    await finish(await pool.ask("child", "/v1/messages", "a"));
+    expect(pool.served).toEqual(["key-1", "key-2"]);
+  });
+
+  it("caps an account when its reply ends, before the provider closes the stream", async () => {
+    const pool = await createPool({
+      accounts: 1,
+      reply: () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start: (controller) =>
+              controller.enqueue(new TextEncoder().encode(claudeEvents(1))),
+          }),
+          EVENT_STREAM,
+        ),
+    });
+    await pool.setCap(pool.ids[0]!, 1);
+    const open = (await pool.ask("a")).body!.getReader();
+    await open.read();
+    expect((await pool.ask("b")).status).toBe(429);
+    await open.cancel();
+    expect((await pool.report()).accounts[0]).toMatchObject({
+      requests: 1,
+      incompleteRequests: 0,
+    });
+  });
+
+  it("names the week's end when the provider gave no reset time", async () => {
+    let limited = false;
+    const pool = await createPool({
+      accounts: 1,
+      reply: () =>
+        limited
+          ? new Response("{}", {
+              status: 429,
+              headers: { "anthropic-ratelimit-unified-5h-status": "rejected" },
+            })
+          : claudeReply(1),
+    });
+    await finish(await pool.ask("a"));
+    limited = true;
+    await (await pool.ask("a")).text();
+    await pool.setCap(pool.ids[0]!, 1);
+    const refused = await pool.ask("a");
+    expect(refused.status).toBe(429);
+    expect(Number(refused.headers.get("retry-after"))).toBe(
+      (WEEK_END - NOW) / 1_000,
+    );
+    expect(await pool.retry()).toEqual({ kind: "blocked", retryAt: WEEK_END });
+  });
+
+  it("reaches a cap that the daily amounts add up to exactly", async () => {
+    let usd = 0.1;
+    const pool = await createPool({
+      accounts: 1,
+      reply: () => claudeReply(usd),
+    });
+    await pool.setCap(pool.ids[0]!, 0.8);
+    await finish(await pool.ask("a"));
+    pool.advanceTo(NOW + 24 * 60 * 60 * 1_000);
+    usd = 0.7;
+    await finish(await pool.ask("a"));
+    expect((await pool.ask("a")).status).toBe(429);
+  });
+
+  it("leaves limits out of the report once they were reset", async () => {
+    const pool = await createPool({
+      accounts: 1,
+      reply: () =>
+        new Response(claudeEvents(1), {
+          headers: {
+            "content-type": "text/event-stream",
+            "anthropic-ratelimit-unified-5h-utilization": "0.9",
+            "anthropic-ratelimit-unified-5h-reset": String(NOW / 1_000 + 60),
+            "anthropic-ratelimit-unified-5h-status": "allowed",
+          },
+        }),
+    });
+    await finish(await pool.ask("a"));
+    const limits = async () => (await pool.report()).accounts[0]?.limits;
+    expect(await limits()).toEqual([{ windowMinutes: 300, utilization: 0.9 }]);
+    pool.advanceTo(NOW + 61_000);
+    expect(await limits()).toEqual([]);
+  });
+
   it("does not count token counting or failed requests", async () => {
     const pool = await createPool({
       accounts: 1,
@@ -277,13 +375,17 @@ describe("weekly caps in the hub", () => {
     expect((await pool.report()).accounts[0]).toMatchObject({ requests: 0 });
   });
 
-  it("still answers when the count cannot be stored", async () => {
-    const pool = await createPool({ accounts: 1 });
-    pool.host.bb.storage.database().exec("DROP TABLE caps_usage");
-    const response = await pool.ask("a");
-    expect(response.status).toBe(200);
-    expect(await response.text()).toContain("message_stop");
-  });
+  it.each([null, 50])(
+    "still answers when counts cannot be stored or read, with the cap at %j",
+    async (cap) => {
+      const pool = await createPool({ accounts: 1 });
+      await pool.setCap(pool.ids[0]!, cap);
+      pool.host.bb.storage.database().exec("DROP TABLE caps_usage");
+      const response = await pool.ask("a");
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain("message_stop");
+    },
+  );
 
   it("counts Codex responses, and refuses at the cap as a Codex usage limit", async () => {
     const pool = await createPool({

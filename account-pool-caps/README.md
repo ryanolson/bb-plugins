@@ -14,13 +14,13 @@ bb pool caps config --pinned-conversations finish
 bb pool spend --weeks 4                   # tokens per day, account and model
 ```
 
-No account has a cap until you set one. An account that reaches its cap takes no requests until the week ends at local midnight. Routing goes to the next account in your order.
+No account has a cap until you set one. An account that reaches its cap takes no requests until the week ends at local midnight. The pooler then picks among the other accounts as it always does, and your account order does not change. Only the `finish` setting below makes an exception.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `--time-zone` | `America/Denver` | Time zone of the days and of the week. |
+| `--time-zone` | `America/Denver` | Time zone of the days and of the week. Recorded days keep the date they had, so a change near the start of a week can move a few hours of spend into the other week. |
 | `--week-starts-on` | `monday` | First day of the week, from 00:00. |
-| `--pinned-conversations` | `move` | `move`: every conversation leaves a capped account at its next request. `finish`: a conversation that used the account in the last 65 minutes stays on it. |
+| `--pinned-conversations` | `move` | `move`: every conversation leaves a capped account at its next request. `finish`: a conversation that used the account in the last 65 minutes stays on it. Its subagents and new conversations do not. |
 
 With the `stay` account selection, new conversations do not go back to the capped account when the next week starts. They stay on the account that took over.
 

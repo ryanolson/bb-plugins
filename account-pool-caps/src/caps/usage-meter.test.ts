@@ -218,33 +218,41 @@ describe("meterResponse", () => {
     expect(seen[0]?.complete).toBe(true);
   });
 
-  it("keeps the prompt of a cancelled Claude stream and reports it incomplete", async () => {
-    let cancelled: unknown = null;
-    const seen: ResponseUsage[] = [];
-    const metered = meterResponse(
-      new Response(
-        new ReadableStream<Uint8Array>({
-          start: (controller) =>
-            controller.enqueue(encoder.encode(sse(CLAUDE_STREAM.slice(0, 3)))),
-          cancel: (reason) => {
-            cancelled = reason;
-          },
-        }),
-        { headers: { "content-type": "text/event-stream" } },
-      ),
-      "anthropic-messages",
-      (usage) => seen.push(usage),
-    );
-    const reader = metered.body!.getReader();
-    await reader.read();
-    await reader.cancel("stop");
-    expect(cancelled).toBe("stop");
-    expect(seen).toHaveLength(1);
-    expect(seen[0]).toMatchObject({
-      complete: false,
-      entries: [{ cacheRead: 9_000, output: 1 }],
-    });
-  });
+  it.each([
+    ["before its first running total", 3, 1],
+    ["between a running total and the end", 4, 250],
+  ])(
+    "reports a Claude stream cancelled %s as incomplete",
+    async (_when, events, output) => {
+      let cancelled: unknown = null;
+      const seen: ResponseUsage[] = [];
+      const metered = meterResponse(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start: (controller) =>
+              controller.enqueue(
+                encoder.encode(sse(CLAUDE_STREAM.slice(0, events))),
+              ),
+            cancel: (reason) => {
+              cancelled = reason;
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+        "anthropic-messages",
+        (usage) => seen.push(usage),
+      );
+      const reader = metered.body!.getReader();
+      await reader.read();
+      await reader.cancel("stop");
+      expect(cancelled).toBe("stop");
+      expect(seen).toHaveLength(1);
+      expect(seen[0]).toMatchObject({
+        complete: false,
+        entries: [{ cacheRead: 9_000, output }],
+      });
+    },
+  );
 
   it("passes an upstream failure on and reports a stream without usage", async () => {
     const seen: ResponseUsage[] = [];

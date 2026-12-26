@@ -84,7 +84,13 @@ export class WeeklyCaps implements HubCaps {
     const cap = this.config.weeklyCapsUsd[accountId];
     if (cap === undefined) return null;
     const week = this.calendar.weekOf(now);
-    return this.spentUsd(accountId, week) >= cap ? week.endsAt : null;
+    try {
+      return this.spentUsd(accountId, week) >= cap ? week.endsAt : null;
+    } catch (error) {
+      // Accounting must not stop requests, so an unreadable count is no cap.
+      this.warn("read", error);
+      return null;
+    }
   }
 
   meter(account: Account, requestUrl: string, response: Response): Response {
@@ -172,10 +178,12 @@ export class WeeklyCaps implements HubCaps {
       enabled: account.enabled,
       active: account.active,
       status: account.status,
-      limits: account.limitWindows.map(({ windowMinutes, utilization }) => ({
-        windowMinutes,
-        utilization,
-      })),
+      limits: account.limitWindows
+        .filter(({ resetAt }) => resetAt === null || resetAt > now)
+        .map(({ windowMinutes, utilization }) => ({
+          windowMinutes,
+          utilization,
+        })),
       weeklyCapUsd: this.config.weeklyCapsUsd[account.id] ?? null,
       spentUsd: sum(rows, (row) => row.usd),
       cappedUntil: this.cappedUntil(account.id, now),
@@ -209,19 +217,25 @@ export class WeeklyCaps implements HubCaps {
       this.publishChange();
     } catch (error) {
       // The client already has its answer, so a lost count is only logged.
-      this.bb.log.warn(
-        `Account Pooler could not record token usage: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      this.warn("record", error);
     }
+  }
+
+  private warn(action: "read" | "record", error: unknown): void {
+    this.bb.log.warn(
+      `Account Pooler could not ${action} token usage: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
 
   private spentUsd(accountId: string, week: Week): number {
     const known = this.spentThisWeek.get(accountId);
     if (known?.firstDay === week.firstDay) return known.usd;
-    const usd = sum(
+    const total = sum(
       this.spend.rows(week.firstDay, week.nextFirstDay, accountId),
       (row) => row.usd,
     );
+    // Whole millionths, because 0.1 + 0.7 is below a cap of 0.8.
+    const usd = Math.round(total * 1_000_000) / 1_000_000;
     this.spentThisWeek.set(accountId, { firstDay: week.firstDay, usd });
     return usd;
   }

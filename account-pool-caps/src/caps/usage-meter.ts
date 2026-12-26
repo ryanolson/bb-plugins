@@ -22,8 +22,12 @@ const MAX_EVENT_BYTES = 32 * 1024 * 1024;
 const LINE_FEED = 10;
 const CARRIAGE_RETURN = 13;
 
-const FINAL_USAGE_EVENTS: Record<UsageFormat, ReadonlySet<string>> = {
-  "anthropic-messages": new Set(["message_start", "message_delta"]),
+const USAGE_EVENTS: Record<UsageFormat, ReadonlySet<string>> = {
+  "anthropic-messages": new Set([
+    "message_start",
+    "message_delta",
+    "message_stop",
+  ]),
   "openai-responses": new Set([
     "response.completed",
     "response.incomplete",
@@ -126,19 +130,26 @@ class UsageReader {
     this.complete = this.usage !== null;
   }
 
-  readEvent(json: string): void {
+  /** True for the event that ends the response. */
+  readEvent(json: string): boolean {
     const event = object(JSON.parse(json));
     const type = text(event?.type);
-    if (event === null || type === null) return;
-    if (!FINAL_USAGE_EVENTS[this.format].has(type)) return;
+    if (event === null || type === null) return false;
+    if (!USAGE_EVENTS[this.format].has(type)) return false;
     if (this.format === "openai-responses") {
-      this.openAi = openAiEntry(object(event.response) ?? {}) ?? this.openAi;
+      this.openAi = openAiEntry(object(event.response) ?? {});
       this.complete = this.openAi !== null;
-    } else if (type === "message_start") {
+      return true;
+    }
+    if (type === "message_stop") {
+      this.complete = this.usage !== null;
+      return true;
+    }
+    if (type === "message_start") {
       this.readMessage(object(event.message) ?? {});
     } else {
       const usage = object(event.usage);
-      if (usage === null) return;
+      if (usage === null) return false;
       // These counts are running totals, so they replace the earlier ones.
       this.usage = {
         ...this.usage,
@@ -146,8 +157,8 @@ class UsageReader {
           Object.entries(usage).filter(([, value]) => value !== null),
         ),
       };
-      this.complete = true;
     }
+    return false;
   }
 
   result(): ResponseUsage {
@@ -259,9 +270,10 @@ function isEventStream(headers: Headers): boolean {
 }
 
 /**
- * Returns the response with the same bytes, and calls `onUsage` once when its
- * body ends, fails, or is cancelled. A parse failure only makes the usage
- * incomplete; it cannot reach the client.
+ * Returns the response with the same bytes, and calls `onUsage` once: before the
+ * client gets the event that ends the response, so that its next request sees
+ * the new total, or when the body ends, fails, or is cancelled without one. A
+ * parse failure only makes the usage incomplete; it cannot reach the client.
  */
 export function meterResponse(
   response: Response,
@@ -279,8 +291,10 @@ export function meterResponse(
     }
   };
   const scanner = isEventStream(response.headers)
-    ? new EventScanner(FINAL_USAGE_EVENTS[format], (data) =>
-        attempt(() => usage.readEvent(data)),
+    ? new EventScanner(USAGE_EVENTS[format], (data) =>
+        attempt(() => {
+          if (usage.readEvent(data)) finish(true);
+        }),
       )
     : null;
   const body: Uint8Array[] = [];

@@ -1,6 +1,6 @@
 # Cut over from the built-in pooler, and back
 
-Both poolers can run at the same time. Each has its own accounts, sign-ins, and routing switches. The cutover turns routing off in one and on in the other. bb reads the route at the start of every turn, so a running turn finishes on the old route and the next turn uses the new one.
+Both poolers can run at the same time. Each has its own accounts, sign-ins, and routing switches. The cutover turns routing on in the fork, then off in the built-in. bb reads the route at the start of every turn, so a running turn finishes on the old route and the next turn uses the new one.
 
 **Do not remove the built-in plugin.** Its accounts and sign-ins are the way back.
 
@@ -24,8 +24,10 @@ No session is affected until the cutover, if step 2 comes before step 3.
    ```
 
 3. Sign in each account, in **Settings > Account Pooler with weekly caps** or with `bb plugin run account-pool-caps account add --provider <claude|codex> --login`. Each sign-in is a separate login, so the built-in keeps its own.
-4. Put the accounts in the same order as in the built-in: `bb plugin run account-pool account list`, then `bb plugin run account-pool-caps account reorder <claude|codex> <id>...`. Copy the settings that differ from the defaults: `bb plugin run account-pool config`, then `bb plugin run account-pool-caps config set <key> <value>`.
-5. Set the caps: `bb plugin run account-pool-caps caps set <id> --usd <amount>`. Check them with `bb plugin run account-pool-caps caps`.
+
+   The command prints a next step that starts with `bb pool`, which is still the built-in. Replace that with `bb plugin run account-pool-caps`: `... account login-complete --session <id> --code-stdin` for Claude, `... account login-poll --session <id>` for Codex.
+4. Put the accounts in the same order as in the built-in. `bb plugin run account-pool account list` shows that order. The fork gives every account a new id, so take the ids from `bb plugin run account-pool-caps account list` for `bb plugin run account-pool-caps account reorder <claude|codex> <id>...`. Copy the settings that differ from the defaults: `bb plugin run account-pool config`, then `bb plugin run account-pool-caps config set <key> <value>`.
+5. Set the caps, with the fork's ids: `bb plugin run account-pool-caps caps set <id> --usd <amount>`. Check them with `bb plugin run account-pool-caps caps`.
 6. Check that every account is `ready`: `bb plugin run account-pool-caps status`.
 
 ## Cut over

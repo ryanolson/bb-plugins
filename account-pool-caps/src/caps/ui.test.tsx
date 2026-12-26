@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import {
@@ -92,7 +92,9 @@ describe("sidebar footer", () => {
 describe("weekly caps settings", () => {
   const section = app.settingsSections.find(({ id }) => id === "weekly-caps");
 
-  function renderSettings(setAccount = vi.fn((_input: unknown) => null)) {
+  function renderSettings(
+    setAccount = vi.fn((_input: unknown): null | Promise<null> => null),
+  ) {
     if (section === undefined) throw new Error("No settings section.");
     const view = renderSlot(
       section,
@@ -123,6 +125,29 @@ describe("weekly caps settings", () => {
       { accountId: account().accountId, weeklyCapUsd: null },
     ]);
     view.getByText("2 of 5 requests ended before their final usage");
+  });
+
+  it("keeps an amount typed while the previous one is being saved", async () => {
+    let finishSave = () => {};
+    const { view, setAccount } = renderSettings(
+      vi.fn(
+        () =>
+          new Promise<null>((resolve) => {
+            finishSave = () => resolve(null);
+          }),
+      ),
+    );
+    const input = await waitFor(() =>
+      view.getByLabelText("Weekly cap for First in US dollars"),
+    );
+    fireEvent.change(input, { target: { value: "50" } });
+    fireEvent.blur(input);
+    await waitFor(() => expect(setAccount).toHaveBeenCalledTimes(1));
+    fireEvent.change(input, { target: { value: "20" } });
+    await act(async () => finishSave());
+    expect(input).toHaveProperty("value", "20");
+    fireEvent.blur(input);
+    await waitFor(() => expect(setAccount).toHaveBeenCalledTimes(2));
   });
 
   it("rejects an amount that is not above zero", async () => {

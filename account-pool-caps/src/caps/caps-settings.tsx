@@ -60,7 +60,8 @@ function CapInput({
     }
     try {
       await save(usd);
-      setDraft(null);
+      // Keep what was typed while this amount was being saved.
+      setDraft((current) => (current === draft ? null : current));
       setError(null);
     } catch (saveError) {
       setError(errorText(saveError));
