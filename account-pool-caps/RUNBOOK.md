@@ -27,7 +27,7 @@ No session is affected until the cutover, if step 2 comes before step 3.
 
    The command prints a next step that starts with `bb pool`, which is still the built-in. Replace that with `bb plugin run account-pool-caps`: `... account login-complete --session <id> --code-stdin` for Claude, `... account login-poll --session <id>` for Codex.
 4. Put the accounts in the same order as in the built-in. `bb plugin run account-pool account list` shows that order. The fork gives every account a new id, so take the ids from `bb plugin run account-pool-caps account list` for `bb plugin run account-pool-caps account reorder <claude|codex> <id>...`. Copy the settings that differ from the defaults: `bb plugin run account-pool config`, then `bb plugin run account-pool-caps config set <key> <value>`.
-5. Set the caps, with the fork's ids: `bb plugin run account-pool-caps caps set <id> --usd <amount>`. Check them with `bb plugin run account-pool-caps caps`.
+5. Set the cap of each enterprise account, with the fork's ids: `bb plugin run account-pool-caps caps set <id> --usd 2500`, once for Claude and once for Codex. That also turns on the default stages. Check both with `bb plugin run account-pool-caps caps`: it must name the enterprise account in stages 1 and 3, and the subscription in stage 2.
 6. Check that every account is `ready`: `bb plugin run account-pool-caps status`.
 
 ## Cut over
@@ -85,4 +85,4 @@ If a built-in account shows an error, renew it with `bb plugin run account-pool 
 
 ## When every account of a provider is capped
 
-Its requests fail with a quota error until the week ends. Provider Retry waits for that time. To continue earlier, raise a cap with `bb pool caps set <id> --usd <amount>` or remove it with `--off`. It takes effect at the next request.
+Its requests fail with a quota error until the week ends. Provider Retry waits for that time. To continue earlier, raise the cap for this week with `bb pool caps bump <id> --usd <amount> --note <why>`. It takes effect at the next request.

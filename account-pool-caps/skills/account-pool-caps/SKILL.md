@@ -13,10 +13,13 @@ For account sign-in and re-login, secret handling, quota refresh, routing settin
 ordering, or failover, read
 [references/accounts-and-routing.md](references/accounts-and-routing.md).
 
-`bb pool caps` shows each account's estimated spend this week and its weekly cap;
+`bb pool caps` shows each account's estimated spend this week, its weekly cap and
+bumps, the stages of each provider, and where the next new conversation goes;
 `bb pool spend` shows the tokens per day and model. A capped account reports
 `exhausted` with the restriction `weekly_spend_cap` until the week ends. Change a
-cap (`bb pool caps set <id> --usd <amount>` or `--off`) only when the user asks.
+cap (`bb pool caps set <id> --usd <amount>` or `--off`), a bump (`bb pool caps bump`)
+or the stages (`bb pool caps stages`) only when the user asks: they decide what money
+is spent.
 
 While the built-in Account Pooler is enabled too, `bb pool` is its command. Then
 use `bb plugin run account-pool-caps <command>` for this plugin.

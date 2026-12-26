@@ -22,6 +22,9 @@ bb pool config set <anthropicUpstreamBaseUrl|codexUpstreamBaseUrl|switchThreshol
 bb pool parent [proxy|isolate]
 bb pool caps [--json]
 bb pool caps set <id> --usd <amount> | --off
+bb pool caps bump <id> --usd <amount> [--note <text>]
+bb pool caps bumps [--weeks <n>] [--json]
+bb pool caps stages <claude|codex> <id>[,<id>...][:<percent>]... | --default
 bb pool caps config [--time-zone <zone>] [--week-starts-on <day>] [--pinned-conversations <move|finish>]
 bb pool spend [--weeks <n>] [--json]
 bb pool token rotate --machine <id-or-name>
@@ -120,6 +123,14 @@ UUID is aligned with the selected OAuth account. Use `bb pool config` to
 inspect the full routing configuration and
 `bb pool config set <key> <value>` to update one value. The upstream URL keys
 are QA-only overrides; `switchThreshold` must be greater than 0 and at most 1.
+
+When an account of a provider has a weekly cap, or stages are saved for the
+provider, new conversations and failovers follow the stages instead of the
+switch threshold and `accountSelection`: the first account, stage by stage, that
+is below the percentage of its stage. The percentage counts the cap without
+bumps and every provider limit window. When no stage has room, any account that
+can still serve is used. The rest of this section describes a provider without
+stages.
 
 Accounts run sequentially per provider: lower priority numbers first, with ties
 following the order accounts were added. New conversations use the current

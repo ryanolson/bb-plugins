@@ -12,14 +12,14 @@ This plugin is a fork of bb's built-in Account Pooler. The upstream code is MIT 
 
 ## Hooks
 
-Our code lives in `src/caps/`. Every line it needs in an upstream file carries the comment `[weekly-caps]`: `grep -rn '\[weekly-caps\]' app.tsx src/*.ts`. The hub sees only the three functions in `src/caps/hub-hooks.ts`. A hub that gets no `caps` option behaves as upstream's.
+Our code lives in `src/caps/`. Every line it needs in an upstream file carries the comment `[weekly-caps]`: `grep -rn '\[weekly-caps\]' app.tsx src/*.ts`. The hub sees only the four functions in `src/caps/hub-hooks.ts`. A hub that gets no `caps` option behaves as upstream's.
 
 | File | Place | What the hook does |
 | --- | --- | --- |
 | `src/hub.ts` | import, `HubOptions`, `createHub` | Takes the `caps` option. The default does nothing. |
 | `src/hub.ts` | `cappedQuota()`, new | Reads a quota and marks it restricted while the account is capped. The result is never stored. |
 | `src/hub.ts` | `status()` | Reads the quota through `cappedQuota()`, so a capped account shows as exhausted with a reset time. |
-| `src/hub.ts` | `eligibility()`, `select()` | Reads the quota through `cappedQuota()`, so a capped account takes no conversation, except a pinned one under `finish`. `select()` passes the account the conversation is pinned to. |
+| `src/hub.ts` | `eligibility()`, `select()` | Reads the quota through `cappedQuota()`, so a capped account takes no conversation, except a pinned one under `finish`. `eligibility()` asks `caps.tiers()` for the order of the accounts, and keeps its own order when that returns null. `select()` passes the account the conversation is pinned to. |
 | `src/hub.ts` | `pinnedAccount()`, new | Finds that pin. Only the `finish` setting uses it. |
 | `src/hub.ts` | `evaluateAccountAvailability()` | Adds the end of the week to the retry time, also when the provider's own limit has no known end, and counts a cap as used-up quota. |
 | `src/hub.ts` | end of `forward()` | Passes the response through `caps.meter()`, which counts its tokens. |
@@ -35,7 +35,7 @@ The other differences from upstream are mechanical:
 
 These names stay upstream's, because other plugins and bb look them up: the RPC methods, `x-bb-account-pool-token`, the environment variables, and the `pool` command.
 
-The caps keep their own table (`caps_usage`) and their own key (`weekly-caps`). Do not add the table to `QUOTA_MIGRATIONS`. bb numbers that list by position, so upstream's next migration would never run.
+The caps keep their own tables (`caps_usage`, `caps_bumps`) and their own key (`weekly-caps`). Do not add the tables to `QUOTA_MIGRATIONS`. bb numbers that list by position, so upstream's next migration would never run.
 
 ## Take a new upstream version
 

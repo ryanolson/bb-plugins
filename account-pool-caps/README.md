@@ -1,28 +1,45 @@
 # bb-plugin-account-pool-caps
 
-bb's built-in Account Pooler, with three additions: it counts the tokens each pooled account spends, it enforces a weekly cap per account, and it shows both in the sidebar footer. [PLUGIN_OVERVIEW.md](PLUGIN_OVERVIEW.md) describes the pooler itself.
+bb's built-in Account Pooler, with these additions: it counts the tokens each pooled account spends, it enforces a weekly cap per account, it sends new conversations through ordered stages of accounts, and it shows all of that in its settings and in the sidebar footer. [PLUGIN_OVERVIEW.md](PLUGIN_OVERVIEW.md) describes the pooler itself.
 
 To replace a running built-in pooler, follow [RUNBOOK.md](RUNBOOK.md). Do not install this plugin next to it without reading the first section.
 
-## Caps
+## Stages
+
+New conversations and failovers go through ordered stages, per provider. A stage is a list of accounts and a percentage. The pooler takes the first account, stage by stage, that is below the percentage of its stage.
+
+As soon as one account of a provider has a weekly cap, that provider gets these stages:
+
+1. Accounts with a cap, until 90% of the cap.
+2. The other accounts, until 75% of any provider limit window.
+3. Accounts with a cap, until full: the cap plus this week's bumps.
+
+- The percentage counts the cap without bumps, so a bump does not delay stage 2. An account with a cap and provider limits stops at whichever comes first.
+- When no stage has room, any account that can still serve is used, until its provider refuses it or its cap stops it. Accounts in no stage come last.
+- A running conversation stays on its account past the percentage, and so do its subagents.
+- Stages replace the pooler's account selection and switch threshold. A provider without a cap and without saved stages routes as upstream does.
+
+Edit the stages in the plugin's settings, or with `bb pool caps stages`. Saved stages name accounts, so an account you add later is in none of them until you add it.
+
+## Caps and bumps
 
 ```sh
-bb pool caps                              # spend this week and cap, per account
-bb pool caps set <account-id> --usd 250   # or --off
-bb pool caps config --time-zone America/Denver --week-starts-on monday
-bb pool caps config --pinned-conversations finish
-bb pool spend --weeks 4                   # tokens per day, account and model
+bb pool caps                                    # spend, caps, bumps, stages, next account
+bb pool caps set <account-id> --usd 2500        # or --off
+bb pool caps bump <account-id> --usd 500 --note "Release week"
+bb pool caps bumps --weeks 4                    # every bump with its time and note
+bb pool caps stages claude <a>:90 <b>,<c>:75 <a>   # or --default
+bb pool caps config --time-zone America/Los_Angeles --week-starts-on monday
+bb pool spend --weeks 4                         # tokens per day, account and model
 ```
 
-No account has a cap until you set one. An account that reaches its cap takes no requests until the week ends at local midnight. The pooler then picks among the other accounts as it always does, and your account order does not change. Only the `finish` setting below makes an exception.
+No account has a cap until you set one. A bump raises one account's cap until the week ends and leaves the cap itself unchanged. A negative amount (`--usd=-100`) takes back an earlier bump of the same week.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `--time-zone` | `America/Denver` | Time zone of the days and of the week. Recorded days keep the date they had, so a change near the start of a week can move a few hours of spend into the other week. |
+| `--time-zone` | `America/Los_Angeles` | Time zone of the days and of the week. Recorded days keep the date they had, so a change near the start of a week can move a few hours of spend into the other week. |
 | `--week-starts-on` | `monday` | First day of the week, from 00:00. |
-| `--pinned-conversations` | `move` | `move`: every conversation leaves a capped account at its next request. `finish`: a conversation that used the account in the last 65 minutes stays on it. Its subagents and new conversations do not. |
-
-With the `stay` account selection, new conversations do not go back to the capped account when the next week starts. They stay on the account that took over.
+| `--pinned-conversations` | `finish` | What a running conversation does when its account reaches the cap. `finish`: it stays until it is idle for 65 minutes, so the account can pass its cap. Its subagents and new conversations go elsewhere. `move`: it leaves at its next request. |
 
 ## How spend is counted
 
