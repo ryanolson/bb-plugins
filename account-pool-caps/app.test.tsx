@@ -205,6 +205,22 @@ describe("Account Pool settings", () => {
     expect(await slot.findByText("Exhausted · resets in 2h 0m")).toBeTruthy();
   });
 
+  it("renames an account from its dialog", async () => {
+    const slot = render([account()], {
+      "account.rename": () => ({ account: null }),
+    });
+    fireEvent.click(
+      await slot.findByRole("button", { name: "Open person@example.com" }),
+    );
+    const name = await slot.findByRole("textbox", { name: "Account name" });
+    fireEvent.change(name, { target: { value: "Personal" } });
+    fireEvent.blur(name);
+    expect(slot.rpcCalls).toContainEqual({
+      method: "account.rename",
+      input: { accountId: account().id, label: "Personal" },
+    });
+  });
+
   it("confirms Remove before dispatching its RPC contract", async () => {
     const slot = render([account()], {
       "account.remove": () => ({ removed: true }),

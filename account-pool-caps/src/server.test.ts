@@ -8271,6 +8271,46 @@ describe("sequential pool recovery", () => {
     expect(calls).toEqual(["/usage", "/usage", "/v1/messages", "/v1/messages"]);
   });
 
+  it("renames an account from the CLI and RPC and refuses an empty name", async () => {
+    const fixture = await createFixture({
+      upstreamUrl: "https://upstream.example",
+      apiKey: "sk-first",
+    });
+    const [account] = z
+      .array(z.object({ id: z.string() }).passthrough())
+      .parse(await fixture.host.harness.behavior.callRpc("account.list", null));
+    const id = account!.id;
+    const label = async () =>
+      z
+        .array(z.object({ label: z.string() }).passthrough())
+        .parse(await fixture.host.harness.behavior.callRpc("account.list", null))
+        .map((entry) => entry.label);
+
+    const renamed = await fixture.host.harness.behavior.runCli([
+      "account",
+      "rename",
+      id,
+      "Claude personal",
+    ]);
+    expect(renamed.exitCode).toBe(0);
+    expect(await label()).toEqual(["Claude personal"]);
+
+    await fixture.host.harness.behavior.callRpc("account.rename", {
+      accountId: id,
+      label: "  Claude work  ",
+    });
+    expect(await label()).toEqual(["Claude work"]);
+
+    const empty = await fixture.host.harness.behavior.runCli([
+      "account",
+      "rename",
+      id,
+      "   ",
+    ]);
+    expect(empty.exitCode).not.toBe(0);
+    expect(await label()).toEqual(["Claude work"]);
+  });
+
   it("applies reordered failover atomically without moving current conversations", async () => {
     const attempts: Array<string | null> = [];
     let rejectFirst = false;

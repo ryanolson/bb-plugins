@@ -371,6 +371,13 @@ export const accountPriorityInputSchema = z
   .object({ accountId: z.string().uuid(), priority: z.number().int() })
   .strict();
 
+export const accountRenameInputSchema = z
+  .object({
+    accountId: z.string().uuid(),
+    label: z.string().trim().min(1).max(80),
+  })
+  .strict();
+
 export const accountReorderInputSchema = z
   .object({
     provider: providerSchema,

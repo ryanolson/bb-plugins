@@ -13,6 +13,7 @@ bb pool account remove <id>
 bb pool account enable <id>
 bb pool account disable <id>
 bb pool account priority <id> <n>
+bb pool account rename <id> "<name>"
 bb pool account reorder <claude|codex> <id>...
 bb pool account refresh <id>
 bb pool status [--json]

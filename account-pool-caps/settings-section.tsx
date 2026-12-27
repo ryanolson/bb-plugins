@@ -5,6 +5,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { EditableField } from "./src/caps/editable-field.js";
 import {
   closestCenter,
   DndContext,
@@ -1511,6 +1512,12 @@ export function AccountPoolSettings() {
             account={selectedAccount}
             threshold={threshold}
             act={(action) => void accountAction(selectedAccount, action)}
+            rename={async (label) => {
+              await rpc.call("account.rename", {
+                accountId: selectedAccount.id,
+                label,
+              });
+            }}
           />
         ) : null}
         {dialog?.kind === "priority" && selectedAccount !== null ? (
@@ -1690,10 +1697,12 @@ function AccountDialog({
   account,
   threshold,
   act,
+  rename,
 }: {
   account: AccountSummary;
   threshold: number;
   act: (action: "toggle" | "refresh" | "relogin" | "remove") => void;
+  rename: (label: string) => Promise<void>;
 }) {
   const windows = displayWindows(account);
   const providerId =
@@ -1733,6 +1742,19 @@ function AccountDialog({
         <SettingsBadge>{tier(account)}</SettingsBadge>
         {account.active ? <ActiveBadge /> : null}
         <SettingsBadge>{statusPresentation(account).label}</SettingsBadge>
+      </div>
+      <div className="space-y-1">
+        <div className="text-sm text-muted-foreground">Name</div>
+        <EditableField
+          key={account.id}
+          label="Account name"
+          saved={account.label}
+          save={async (text) => {
+            if (text === "" || text.length > 80)
+              throw new Error("Use a name of 1 to 80 characters.");
+            await rename(text);
+          }}
+        />
       </div>
       <div className="space-y-4">
         {windows.length === 0 ? (

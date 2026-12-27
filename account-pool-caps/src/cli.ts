@@ -10,6 +10,7 @@ import {
   accountAddInputSchema,
   accountIdInputSchema,
   accountPriorityInputSchema,
+  accountRenameInputSchema,
   accountReorderInputSchema,
   accountPoolConfigSetInputSchema,
   bypassInputSchema,
@@ -599,6 +600,45 @@ export function registerPoolCli(
               stdout: input.options.json
                 ? json({ ok: true, account })
                 : `Set ${account.label} priority to ${account.priority}.\n`,
+            };
+          },
+        }),
+        "account rename": cliCommand({
+          summary: "Change the name an account is listed under",
+          positionals: [
+            ACCOUNT_ID_POSITIONAL,
+            {
+              name: "name",
+              description: "New name, up to 80 characters",
+              required: true,
+            },
+          ],
+          options: { json: JSON_OPTION },
+          run: async (input) => {
+            const parsed = accountRenameInputSchema.safeParse({
+              accountId: input.positionals.id,
+              label: input.positionals.name,
+            });
+            if (!parsed.success) {
+              throw new PluginCliError(
+                "Use an account id and a name of 1 to 80 characters.",
+                { code: "invalid_value" },
+              );
+            }
+            const account = await operations.rename(
+              parsed.data.accountId,
+              parsed.data.label,
+            );
+            if (account === null) {
+              throw new PluginCliError("Account not found.", {
+                code: "account_not_found",
+              });
+            }
+            return {
+              exitCode: 0,
+              stdout: input.options.json
+                ? json({ ok: true, account })
+                : `Renamed the account to ${account.label}.\n`,
             };
           },
         }),
