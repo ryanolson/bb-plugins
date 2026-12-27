@@ -76,6 +76,16 @@ A turn sends many requests on the route it started with, so wait for the turns, 
 
 If a turn still used the old route, it fails with a connection error. Send the message again.
 
+## Update the fork
+
+```sh
+bb plugin update account-pool-caps
+```
+
+The plugin is installed from `main`, so this picks up what is merged there. Sign-ins, caps, bumps, and recorded tokens stay.
+
+**Never run `bb plugin remove account-pool-caps`.** It deletes all of those, and every account needs a new sign-in. Do not change the install source either, because that takes a remove and a new install.
+
 ## Roll back
 
 This works at any time, and takes effect at the next turn.
