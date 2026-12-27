@@ -1,0 +1,69 @@
+# bb-plugin-account-pool-caps
+
+bb's built-in Account Pooler, with these additions: it counts the tokens each pooled account spends, it enforces a weekly cap per account, it sends new conversations through ordered stages of accounts, and it shows all of that in its settings and in the sidebar footer. [PLUGIN_OVERVIEW.md](PLUGIN_OVERVIEW.md) describes the pooler itself.
+
+To replace a running built-in pooler, follow [RUNBOOK.md](RUNBOOK.md). Do not install this plugin next to it without reading the first section.
+
+## Stages
+
+New conversations and failovers go through ordered stages, per provider. A stage is a list of accounts and a percentage. The pooler takes the first account, stage by stage, that is below the percentage of its stage.
+
+As soon as one account of a provider has a weekly cap, that provider gets these stages. A cap on a subscription moves it to stages 1 and 3 as well, so save your own stages first if you want it elsewhere.
+
+1. Accounts with a cap, until 90% of the cap.
+2. The other accounts, until 75% of any provider limit window.
+3. Accounts with a cap, until full: the cap plus this week's bumps.
+
+- The percentage counts the cap without bumps, so a bump does not delay stage 2. An account with a cap and provider limits stops at whichever comes first.
+- When no stage has room, any account that can still serve is used, until its provider refuses it or its cap stops it. Accounts in no stage come last.
+- A running conversation stays on its account past the percentage, and so do its subagents.
+- A limit for one model family moves only the requests for that family, so they can go to another account than the one the settings show as next.
+- Stages replace the pooler's account selection and switch threshold. A provider without a cap and without saved stages routes as upstream does.
+
+Edit the stages in the plugin's settings, or with `bb pool caps stages`. Saved stages name accounts, so an account you add later is in none of them until you add it.
+
+## Caps and bumps
+
+```sh
+bb pool caps                                    # spend, caps, bumps, stages, next account
+bb pool caps set <account-id> --usd 2500        # or --off
+bb pool caps bump <account-id> --usd 500 --note "Release week"
+bb pool caps bumps --weeks 4                    # every bump with its time and note
+bb pool caps stages claude <a>:90 <b>,<c>:75 <a>   # or --default
+bb pool caps config --time-zone America/Los_Angeles --week-starts-on monday
+bb pool spend --weeks 4                         # tokens per day, account and model
+```
+
+No account has a cap until you set one. A bump raises one account's cap until the week ends and leaves the cap itself unchanged. A change of the week moves the end of the active bumps with it. A negative amount (`--usd=-100`) takes back an earlier bump of the same week.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `--time-zone` | `America/Los_Angeles` | Time zone of the days and of the week. Recorded days keep the date they had, so a change near the start of a week can move a few hours of spend into the other week. |
+| `--week-starts-on` | `monday` | First day of the week, from 00:00. |
+| `--pinned-conversations` | `finish` | What a running conversation does when its account reaches the cap. `finish`: it stays until it is idle for 65 minutes, so the account can pass its cap. New conversations go elsewhere, and so do subagents that start after the cap was reached. `move`: it leaves at its next request. |
+
+## How spend is counted
+
+- The plugin reads the usage that the provider reports at the end of each response. It stores input, cache read, cache write and output tokens per account, model and day. It does not store prompts or replies.
+- `src/caps/prices.ts` turns the tokens into US dollars at API list prices, with the fast and long-prompt rates. A price change also applies to the weeks already recorded.
+- A subscription is not billed per token, so for those accounts the number is only a measure of use.
+- A model without a price counts at the provider's highest price, and the report names it.
+- A response that is cancelled or fails before its end has no final usage. The report shows how many there were, because the spend is then too low.
+- Image generation, Codex search, and web search fees are not counted. A parent bb server counts the traffic that a nested server sends through it.
+- A cap stops the next request, not a running one. Several long requests at once can pass it.
+- Spend belongs to the account's entry in the pool. **Sign in again** keeps it. Removing the account and adding it again starts at zero, without a cap.
+
+Other plugins can read the report from the discoverable RPC method `account-pool-caps.v1.spend`.
+
+## Develop
+
+```sh
+npm ci --legacy-peer-deps
+npm run typecheck
+npm test
+bb plugin build .
+```
+
+bb gives an agent's shell the route and token of the live pool. Unset `BB_ACCOUNT_POOL_PARENT_URL` and `BB_ACCOUNT_POOL_PARENT_TOKEN` before you run the tests.
+
+[UPSTREAM.md](UPSTREAM.md) records the forked commit, the hooks in upstream's files, and how to take a new upstream version.
