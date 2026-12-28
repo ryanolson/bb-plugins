@@ -1,6 +1,6 @@
 # bb-plugin-account-pool-caps
 
-bb's built-in Account Pooler, with these additions: it counts the tokens each pooled account spends, it enforces a weekly cap per account, it sends new conversations through ordered stages of accounts, and it shows all of that in its settings and in the sidebar footer. [PLUGIN_OVERVIEW.md](PLUGIN_OVERVIEW.md) describes the pooler itself.
+bb's built-in Account Pooler, with these additions: it counts the tokens each pooled account spends, it enforces a weekly cap per account, it sends new conversations through ordered stages of accounts, it lets you pick the account of a thread, and it shows all of that in its settings and in the sidebar footer. [PLUGIN_OVERVIEW.md](PLUGIN_OVERVIEW.md) describes the pooler itself.
 
 To replace a running built-in pooler, follow [RUNBOOK.md](RUNBOOK.md). Do not install this plugin next to it without reading the first section.
 
@@ -21,6 +21,25 @@ As soon as one account of a provider has a weekly cap, that provider gets these 
 - Stages replace the pooler's account selection and switch threshold. A provider without a cap and without saved stages routes as upstream does.
 
 Edit the stages in the plugin's settings, or with `bb pool caps stages`. Saved stages name accounts, so an account you add later is in none of them until you add it.
+
+## Pick an account for a thread
+
+The message box has an account control for Claude Code and Codex. **Auto** is the default and routes through the stages. The other choices are the enabled accounts of the thread's provider. The control is hidden when the provider has fewer than two accounts, when its routing is off, and in a bypassed thread.
+
+- A picked account ignores the order and the percentages of the stages. It still obeys its weekly cap, and its spend is counted.
+- When the picked account cannot serve, the request fails with the reason. The pooler never uses another account instead. If the account is already at its cap, bb does not start the thread and keeps your message, and you cannot move a running thread to it.
+- The pick stays with the thread and with the subagents inside it. A new bb thread, a fork, and a handoff to another provider start on Auto.
+- You can change the account of a running thread between turns. The next message uses it. If the new account belongs to another organization, the model can lose its earlier reasoning, or the provider can refuse the conversation. bb warns you first.
+- Back on Auto, a conversation stays on its account until normal routing moves it.
+- `--pinned-conversations finish` also applies to a picked thread: a conversation that is running when its account reaches the cap can finish there.
+
+On the New thread screen, the pick is a pill in your message. Remove the pill to go back to Auto. The pill has three side effects:
+
+- The agent gets one extra line that names the account.
+- A thread title that bb takes from the message contains the account name and the start of that extra line.
+- In a slash command, the account name and the extra line become part of the arguments. A command that you type after the pill runs only when a space follows it. To avoid both, start the thread on Auto and pick the account afterwards.
+
+When a picked Codex account is at its provider's limit, or reaches its cap during a thread, Codex shows its own "You've hit your usage limit" text without the account's name.
 
 ## Caps and bumps
 

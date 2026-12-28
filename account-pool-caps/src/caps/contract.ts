@@ -1,8 +1,23 @@
 import { z } from "zod";
-import { accountSummarySchema, providerSchema } from "../contracts.js";
+import {
+  accountSummarySchema,
+  providerSchema,
+  type PoolProvider,
+} from "../contracts.js";
 import { isTimeZone, WEEKDAYS } from "./week.js";
 
 export const CAPS_CHANGED = "caps-changed";
+export const PICKS_CHANGED = "picks-changed";
+
+/** The mention that carries the picked account inside a new thread's message. */
+export const PICK_MENTION_PROVIDER = "account";
+
+export function poolProviderOf(
+  providerId: string | null | undefined,
+): PoolProvider | null {
+  if (providerId === "claude-code") return "claude";
+  return providerId === "codex" ? "codex" : null;
+}
 
 /** Spend and caps for other plugins. Read only, and found by this name. */
 export const spendReportMethod = "account-pool-caps.v1.spend";
@@ -166,3 +181,43 @@ export const spendReportSchema = z
   .strict();
 
 export type SpendReport = z.infer<typeof spendReportSchema>;
+
+export const pickOptionsInputSchema = z
+  .object({
+    /** The provider that a new thread would use. Ignored with a thread. */
+    providerId: z.string().nullable(),
+    threadId: z.string().min(1).nullable(),
+  })
+  .strict();
+
+export const pickInputSchema = z
+  .object({
+    threadId: z.string().min(1),
+    /** Null goes back to Auto. */
+    accountId: z.string().uuid().nullable(),
+  })
+  .strict();
+
+export const pickOptionsSchema = z
+  .object({
+    provider: providerSchema,
+    /** Empty when the pool does not serve the thread. */
+    accounts: z.array(
+      z
+        .object({
+          accountId: z.string(),
+          label: z.string(),
+          status: accountSummarySchema.shape.status,
+          cappedUntil: z.number().nullable(),
+        })
+        .strict(),
+    ),
+    /** The thread's own pick, or null for Auto. */
+    picked: z
+      .object({ accountId: z.string(), label: z.string() })
+      .strict()
+      .nullable(),
+  })
+  .strict();
+
+export type PickOptions = z.infer<typeof pickOptionsSchema>;

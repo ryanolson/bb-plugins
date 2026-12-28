@@ -73,6 +73,12 @@ Routed Claude Code also receives `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1`, so it
 neither reads nor refreshes this machine's Claude login. Features that need
 that login (Claude in Chrome, claude.ai connectors, Remote Control) stay off in
 routed threads; use `bb pool bypass <thread-id>` for a thread that needs them.
+A person can pick one pooled account for a thread with the account control in
+the message box. That thread presents `<token>.<thread-id>`, and the hub uses
+only the picked account for it. When that account cannot serve, the request
+fails with an error that names the account; tell the person to change the
+account control. There is no CLI command for the pick, and a thread that you
+spawn starts on Auto.
 Claude Code removes `ANTHROPIC_AUTH_TOKEN` from tool subprocesses in this mode,
 so route a nested `claude` explicitly with
 `ANTHROPIC_AUTH_TOKEN="$BB_ACCOUNT_POOL_PARENT_TOKEN" claude ...`.

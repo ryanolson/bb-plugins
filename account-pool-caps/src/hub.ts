@@ -46,6 +46,7 @@ import type {
 import { parentRequestHeaders, type ParentPool } from "./parent-pool.js";
 import { isHostUnreachableTransportError } from "./upstream-transport.js";
 import { NO_CAPS, type HubCaps } from "./caps/hub-hooks.js"; // [weekly-caps]
+import { splitThreadToken } from "./caps/thread-token.js"; // [weekly-caps]
 
 const ROUTE = "/api/v1/plugins/account-pool-caps/http";
 const DEFAULT_REFRESH_URL = "https://platform.claude.com/v1/oauth/token";
@@ -94,6 +95,7 @@ const DROPPED_RESPONSE_HEADERS = new Set([
 
 interface HubOptions {
   caps: HubCaps; // [weekly-caps]
+  pickedAccount: (threadId: string, provider: PoolProvider) => string | null; // [weekly-caps]
   accounts: AccountStore;
   quotas: QuotaStore;
   affinity: PoolAffinityStore;
@@ -135,6 +137,7 @@ interface RoutingAttempt {
   binding: AccountBinding | null;
   active: ActiveAccount | null;
   pinnedAccountId: string | null;
+  picked: boolean; // [weekly-caps]
 }
 interface UpstreamResult {
   response: Response;
@@ -216,10 +219,7 @@ export class AccountPoolHub {
   }
 
   async authenticate(request: Request): Promise<string | null> {
-    const token =
-      request.headers.get("x-bb-account-pool-token") ??
-      readBearer(request.headers.get("authorization"));
-    return this.options.hubTokens.authenticate(token);
+    return this.options.hubTokens.authenticate(presentedToken(request).token); // [weekly-caps]
   }
 
   async replaceSecret(accountId: string, secret: AccountSecret): Promise<void> {
@@ -267,7 +267,16 @@ export class AccountPoolHub {
         503,
         "Account Pooler is not accepting requests.",
       );
+    // [weekly-caps] Read for every request, so that a new pick counts at once.
+    const { threadId } = presentedToken(request);
+    const pickedAccountId =
+      threadId === null ? null : this.options.pickedAccount(threadId, provider);
     const parent = this.options.getParentRoute();
+    if (parent !== null && pickedAccountId !== null) // [weekly-caps]
+      return adapter.errorResponse(
+        400,
+        "This thread uses a picked account, but this bb now uses the accounts of its parent bb. Set the thread's account to Auto.",
+      );
     if (parent !== null) {
       return this.forwardToParent(request, adapter, routePath, parent);
     }
@@ -276,6 +285,7 @@ export class AccountPoolHub {
       new Uint8Array(await request.arrayBuffer()),
       adapter,
       hostId,
+      pickedAccountId, // [weekly-caps]
     );
   }
 
@@ -597,6 +607,7 @@ export class AccountPoolHub {
     body: Uint8Array,
     adapter: ProviderAdapter,
     hostId: string,
+    pickedAccountId: string | null, // [weekly-caps]
   ): Promise<Response> {
     const signal = AbortSignal.any([request.signal, this.stopped.signal]);
     const attempted = new Set<string>();
@@ -605,12 +616,15 @@ export class AccountPoolHub {
       binding: null,
       active: null,
       pinnedAccountId: null,
+      picked: pickedAccountId !== null, // [weekly-caps]
     };
     let previousAccountId: string | null = null;
     let failure: FailureSummary | null = null;
     let usageRefreshed = false;
     const accounts = (await this.options.accounts.list()).filter(
-      (account) => account.provider === adapter.provider,
+      (account) =>
+        account.provider === adapter.provider &&
+        (pickedAccountId === null || account.id === pickedAccountId), // [weekly-caps]
     );
     const candidateIds = new Set(accounts.map((account) => account.id));
     const parsed = adapter.parseRequest(body, request.headers);
@@ -693,6 +707,7 @@ export class AccountPoolHub {
                 "The current Account Pooler account is temporarily rate limited.",
               headers: { "retry-after": String(Math.ceil(heldMs / 1_000)) },
             };
+            if (routing.picked) break; // [weekly-caps]
             if (selected.keepAffinity)
               return adapter.errorResponse(
                 failure.status,
@@ -840,7 +855,7 @@ export class AccountPoolHub {
               await abortable(pacing.result, signal);
               continue;
             }
-            if (!selected.keepAffinity) {
+            if (!selected.keepAffinity || routing.picked) { // [weekly-caps]
               failure = {
                 status: 429,
                 message: await this.discardUpstream(upstream, true),
@@ -960,6 +975,13 @@ export class AccountPoolHub {
         }
       }
       signal.throwIfAborted();
+      if (pickedAccountId !== null) // [weekly-caps]
+        return this.pickedFailureResponse(
+          accounts[0],
+          failure,
+          family,
+          adapter,
+        );
       return failure === null
         ? this.noEligibleResponse(accounts, family, adapter)
         : adapter.errorResponse(
@@ -1109,7 +1131,10 @@ export class AccountPoolHub {
     const pinnable = eligible === usable ? usable : accepted;
     const unattempted = eligible.filter(isUnattempted);
     const candidates = unattempted.filter(
-      ({ quota }) => quota.heldUntil === null || quota.heldUntil <= now,
+      ({ quota }) =>
+        routing.picked || // [weekly-caps] Waits for a short hold, as a pin does.
+        quota.heldUntil === null ||
+        quota.heldUntil <= now,
     );
     let binding =
       affinityKey === null ? undefined : this.affinityBindings.get(affinityKey);
@@ -1190,7 +1215,8 @@ export class AccountPoolHub {
     }
     if (active === undefined) {
       active = { accountId: selected.account.id };
-      this.activeAccounts.set(provider, active);
+      // [weekly-caps] A pick never decides where other conversations go.
+      if (!routing.picked) this.activeAccounts.set(provider, active);
     }
     routing.binding ??= binding ?? null;
     routing.active ??= active;
@@ -1203,11 +1229,13 @@ export class AccountPoolHub {
       );
     const rebind =
       affinityKey !== null &&
-      !familyDetour(boundAccountId) &&
-      (bound === undefined ||
-        bound.account.id === selected.account.id ||
-        (binding === routing.binding && attempted.has(bound.account.id)));
+      (routing.picked || // [weekly-caps]
+        (!familyDetour(boundAccountId) &&
+          (bound === undefined ||
+            bound.account.id === selected.account.id ||
+            (binding === routing.binding && attempted.has(bound.account.id)))));
     const advance =
+      !routing.picked && // [weekly-caps]
       !familyDetour(active.accountId) &&
       (reorders
         ? selected === next
@@ -1216,7 +1244,9 @@ export class AccountPoolHub {
           (active === routing.active && attempted.has(active.accountId)));
     return {
       ...selected,
-      keepAffinity: selected.account.id === routing.pinnedAccountId,
+      keepAffinity:
+        routing.picked || // [weekly-caps]
+        selected.account.id === routing.pinnedAccountId,
       accept: () => {
         if (rebind && this.affinityBindings.get(affinityKey) === binding) {
           const accepted = {
@@ -1628,6 +1658,7 @@ export class AccountPoolHub {
   async retryAvailability(
     provider: PoolProvider,
     family: ModelFamily,
+    pickedAccountId: string | null = null, // [weekly-caps]
   ): Promise<RetryAvailability> {
     const parent = this.options.getParentRoute();
     if (parent !== null) {
@@ -1648,7 +1679,9 @@ export class AccountPoolHub {
       return { kind: "unavailable", reason: "source-unavailable" };
     }
     const accounts = (await this.options.accounts.list()).filter(
-      (account) => account.provider === provider,
+      (account) =>
+        account.provider === provider &&
+        (pickedAccountId === null || account.id === pickedAccountId), // [weekly-caps]
     );
     return this.accountAvailability(accounts, family);
   }
@@ -1746,6 +1779,58 @@ export class AccountPoolHub {
     const headers = { "retry-after": String(retryAfter) };
     return quotaExhausted
       ? adapter.quotaExhaustedResponse(message, next ?? null, headers)
+      : adapter.errorResponse(429, message, headers);
+  }
+
+  /**
+   * [weekly-caps] The final answer when the picked account did not serve. A
+   * problem that waiting cannot fix is a 400, so that agents do not retry it.
+   */
+  private pickedFailureResponse(
+    account: Account | undefined,
+    failure: FailureSummary | null,
+    family: ModelFamily,
+    adapter: ProviderAdapter,
+  ): Response {
+    const advice = "Pick another account for this thread, or set it to Auto.";
+    if (account === undefined)
+      return adapter.errorResponse(
+        400,
+        `The account picked for this thread is no longer in the Account Pooler. ${advice}`,
+      );
+    const name = `"${account.label}", the account picked for this thread,`;
+    if (!account.enabled)
+      return adapter.errorResponse(400, `${name} is turned off. ${advice}`);
+    const { error } = this.options.quotas.get(account.id);
+    if (error !== null)
+      return adapter.errorResponse(
+        400,
+        `${name} has a sign-in problem: ${error} ${advice}`,
+      );
+    if (failure !== null)
+      return adapter.errorResponse(
+        failure.status,
+        `${name} failed: ${failure.message} ${advice}`,
+        failure.headers,
+      );
+    const now = this.options.now();
+    const { availability, quotaExhausted } = this.evaluateAccountAvailability(
+      [account],
+      family,
+    );
+    const next = availability.kind === "blocked" ? availability.retryAt : null;
+    const reason =
+      this.options.caps.cappedUntil(account.id, now) !== null
+        ? "reached its weekly cap"
+        : "is at its provider's limit";
+    const message = `${name} ${reason}.${next === null ? "" : ` It is expected back at ${new Date(next).toISOString()}.`} ${advice}`;
+    const headers = {
+      "retry-after": String(
+        Math.max(1, Math.ceil(((next ?? now + 1_000) - now) / 1_000)),
+      ),
+    };
+    return quotaExhausted
+      ? adapter.quotaExhaustedResponse(message, next, headers)
       : adapter.errorResponse(429, message, headers);
   }
 
@@ -1873,8 +1958,22 @@ export class AccountPoolHub {
   }
 }
 
+// [weekly-caps]
+function presentedToken(request: Request): {
+  token: string | null;
+  threadId: string | null;
+} {
+  const presented =
+    request.headers.get("x-bb-account-pool-token") ??
+    readBearer(request.headers.get("authorization"));
+  return presented === null
+    ? { token: null, threadId: null }
+    : splitThreadToken(presented);
+}
+
 export function createHub(options: {
   caps?: HubCaps; // [weekly-caps]
+  pickedAccount?: HubOptions["pickedAccount"]; // [weekly-caps]
   accounts: AccountStore;
   quotas: QuotaStore;
   affinity: PoolAffinityStore;
@@ -1913,6 +2012,7 @@ export function createHub(options: {
   ]);
   return new AccountPoolHub({
     caps: options.caps ?? NO_CAPS, // [weekly-caps]
+    pickedAccount: options.pickedAccount ?? (() => null), // [weekly-caps]
     accounts: options.accounts,
     quotas: options.quotas,
     affinity: options.affinity,

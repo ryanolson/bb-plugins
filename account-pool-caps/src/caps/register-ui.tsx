@@ -15,6 +15,12 @@ const AccountPoolFooter = experimental_lazy(() =>
   })),
 );
 
+const AccountPicker = experimental_lazy(() =>
+  import("./account-picker.js").then((module) => ({
+    default: module.AccountPicker,
+  })),
+);
+
 export function registerCapsUi(app: PluginAppBuilder): void {
   app.slots.settingsSection({
     id: "weekly-caps",
@@ -26,5 +32,10 @@ export function registerCapsUi(app: PluginAppBuilder): void {
     label: "Account Pooler",
     icon: "Layers",
     component: AccountPoolFooter,
+  });
+  app.composer.customize({
+    id: "account",
+    scopes: ["new-thread", "thread"],
+    actions: [{ id: "account", component: AccountPicker }],
   });
 }
