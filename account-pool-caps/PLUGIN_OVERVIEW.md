@@ -7,7 +7,7 @@ Keep a Claude Code or Codex thread running when one account hits its limit. The 
 - Drag handles (or Space and arrow keys) set the account order within each provider in settings, as does `bb pool account reorder <claude|codex> <id>...`.
 - Live limit windows per account and model family in settings, and the same numbers from `bb pool status`.
 - A routing switch per provider and a bypass per thread, so one thread can go straight to its own credentials.
-- Tokens counted per account, model and day, an estimated spend, and a weekly cap per account in US dollars. A capped account takes no new conversations until the week ends, and a bump raises its cap for one week. New conversations go through ordered stages of accounts, each with a percentage. The settings edit all of this, and the sidebar footer shows spend, caps and limits.
+- Tokens counted per account, model and day, an estimated spend, and a weekly cap per account in US dollars. A capped account takes no new conversations until the week ends, and a bump raises its cap for one week. New conversations go through ordered stages of accounts, each with a percentage. The settings edit all of this, and the sidebar footer shows how much of each cap and limit is used, with the dollars on hover and a refresh button.
 
 ## How it works
 

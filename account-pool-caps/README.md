@@ -42,6 +42,10 @@ No account has a cap until you set one. A bump raises one account's cap until th
 | `--week-starts-on` | `monday` | First day of the week, from 00:00. |
 | `--pinned-conversations` | `finish` | What a running conversation does when its account reaches the cap. `finish`: it stays until it is idle for 65 minutes, so the account can pass its cap. New conversations go elsewhere, and so do subagents that start after the cap was reached. `move`: it leaves at its next request. |
 
+## Sidebar footer
+
+Each account shows the percentage used: of its cap with this week's bumps, and of each provider limit window. Hover an account for the dollars. For a subscription they are the estimated cost at API prices, not a bill. The refresh button reads the spend again and asks the providers for their limits, except for an account in error.
+
 ## How spend is counted
 
 - The plugin reads the usage that the provider reports at the end of each response. It stores input, cache read, cache write and output tokens per account, model and day. It does not store prompts or replies.
