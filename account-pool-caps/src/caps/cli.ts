@@ -11,6 +11,7 @@ import {
   type SpendReport,
   type Stage,
 } from "./contract.js";
+import { followsCapWeek, limitUses, mainSpend } from "./limits.js";
 import type { Bump, SpendRow } from "./spend-store.js";
 import { WEEKDAYS, isTimeZone } from "./week.js";
 import type { WeeklyCaps } from "./weekly-caps.js";
@@ -41,15 +42,29 @@ function usd(value: number): string {
 }
 
 function accountNotes(account: AccountSpend): string {
+  const { incompleteRequests, unpricedModels } = mainSpend(account);
   return [
-    account.incompleteRequests > 0
-      ? `${account.incompleteRequests} without final usage`
-      : null,
-    account.unpricedModels.length > 0
-      ? `no price for ${account.unpricedModels.join(", ")}`
+    incompleteRequests > 0 ? `${incompleteRequests} without final usage` : null,
+    unpricedModels.length > 0
+      ? `no price for ${unpricedModels.join(", ")}`
       : null,
   ]
     .filter((note) => note !== null)
+    .join("; ");
+}
+
+/** Each provider limit window, with the spend since that window started. */
+function formatLimits(account: AccountSpend): string {
+  return limitUses(account)
+    .map(({ window, percent, resetAt, spend }) =>
+      [
+        `${window}=${percent}%`,
+        ...(spend === null ? [] : [usd(spend.spentUsd)]),
+        ...(resetAt === null
+          ? []
+          : [`resets ${new Date(resetAt).toISOString()}`]),
+      ].join(" "),
+    )
     .join("; ");
 }
 
@@ -81,7 +96,7 @@ function formatRouting(
 function formatReport(report: SpendReport): string {
   const { policy } = report;
   return [
-    `Week: ${new Date(report.weekStartsAt).toISOString()} to ${new Date(report.weekEndsAt).toISOString()}`,
+    `Cap week: ${new Date(report.weekStartsAt).toISOString()} to ${new Date(report.weekEndsAt).toISOString()}`,
     `timeZone: ${policy.timeZone}`,
     `weekStartsOn: ${policy.weekStartsOn}`,
     `pinnedConversations: ${policy.pinnedConversations}`,
@@ -103,6 +118,7 @@ function formatReport(report: SpendReport): string {
       "Effective cap",
       "Capped",
       "Requests",
+      "Provider limits",
       "Notes",
     ].join("\t"),
     ...report.accounts.map((account) =>
@@ -110,12 +126,13 @@ function formatReport(report: SpendReport): string {
         account.accountId,
         account.label,
         account.provider,
-        usd(account.spentUsd),
+        followsCapWeek(account) ? usd(account.spentUsd) : "-",
         usdOrDash(account.weeklyCapUsd),
         usdOrDash(account.bumpUsd),
         usdOrDash(account.effectiveCapUsd),
         account.cappedUntil === null ? "-" : "yes",
-        String(account.requests),
+        String(mainSpend(account).requests),
+        formatLimits(account) || "-",
         accountNotes(account) || "-",
       ].join("\t"),
     ),
@@ -219,7 +236,8 @@ export function capsCommands(
     new Map((await listAccounts()).map(({ id, label }) => [id, label]));
   return {
     caps: cliCommand({
-      summary: "Show each account's spend this week and its weekly cap",
+      summary:
+        "Show each account's weekly cap and provider limits, with the spend in each",
       description: ESTIMATE_NOTE,
       options: { json: JSON_OPTION },
       run: (input) => showReport(input.options.json),

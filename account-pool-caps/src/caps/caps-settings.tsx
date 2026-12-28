@@ -77,7 +77,7 @@ function WeekSettings({
   return (
     <SettingsSection
       title="Weekly cap rules"
-      description={`For both providers. This week ends ${formatTime(report.weekEndsAt, report)}.`}
+      description={`For the accounts with a cap, of both providers. The caps reset ${formatTime(report.weekEndsAt, report)}.`}
     >
       <div className="divide-y divide-border [&>*]:py-3 [&>*:first-child]:pt-0 [&>*:last-child]:pb-0">
         {error === null ? null : (
@@ -85,7 +85,7 @@ function WeekSettings({
         )}
         <ChoiceDropdownSetting
           label="Week starts on"
-          description="Spend and bumps start again at 00:00 on this day."
+          description="Caps and bumps start again at 00:00 on this day. Provider limits keep their own reset times."
           triggerAriaLabel="Week starts on"
           options={WEEKDAY_CHOICES}
           selected={

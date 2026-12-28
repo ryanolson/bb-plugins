@@ -15,9 +15,8 @@ import {
   errorText,
   formatTime,
   formatUsd,
-  limitLabels,
   spendCaveat,
-  spendLabel,
+  spendLines,
 } from "./spend-view.js";
 
 function BumpForm({
@@ -111,7 +110,6 @@ function AccountItem({
   const [bumping, setBumping] = useState(false);
   const { weeklyCapUsd: cap, effectiveCapUsd: effective, bumps } = account;
   const caveat = spendCaveat(account);
-  const limits = limitLabels(account);
   return (
     <SettingsListItem
       title={account.label}
@@ -122,18 +120,17 @@ function AccountItem({
           <SettingsBadge>Disabled</SettingsBadge>
         ) : undefined
       }
-      meta={[`${spendLabel(account)} this week`]}
       description={
         <div className="space-y-1.5">
+          {spendLines(account, report).map((line) => (
+            <p key={line}>{line}</p>
+          ))}
           {cap === null || effective === null || bumps.length === 0 ? null : (
             <p>
               Cap {formatUsd(cap)} + bumps {formatUsd(account.bumpUsd)} ={" "}
               {formatUsd(effective)} until{" "}
               {formatTime(report.weekEndsAt, report)}
             </p>
-          )}
-          {limits.length === 0 ? null : (
-            <p>Provider limits used: {limits.join(" · ")}</p>
           )}
           {caveat === null ? null : <p>{caveat}</p>}
           <CapBar account={account} className="max-w-md" />
@@ -206,7 +203,7 @@ export function AccountCaps({
   return (
     <SettingsList
       title="Weekly caps"
-      description="An account at its cap takes no new conversations until the next week. Spend is estimated: recorded tokens at API list prices."
+      description="An account at its cap takes no new conversations until the cap resets. A provider limit resets at its own time. Spend is estimated: recorded tokens at API list prices."
     >
       {accounts.map((account) => (
         <AccountItem

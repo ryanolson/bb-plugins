@@ -203,7 +203,7 @@ function resetLabel(timestamp: number | null): string {
   const minutes = Math.max(1, Math.round((timestamp - Date.now()) / 60_000));
   if (minutes < 1_440)
     return `resets in ${minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`}`;
-  return `resets ${new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(timestamp)}`;
+  return `resets ${new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(timestamp)}`; // [weekly-caps]
 }
 const STATUS_CACHE_KEY = "account-pool-caps:status";
 

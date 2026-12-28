@@ -15,9 +15,16 @@ type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 /** Model name for responses that ended without any usage. */
 const UNMETERED_MODEL = "unmetered";
 
-const rowSchema = z.object({
-  day: z.string(),
-  account_id: z.string(),
+/**
+ * How long the time of each request is kept. Longer than any limit window: the
+ * longest is a month.
+ */
+const RECENT_MS = 35 * 24 * 60 * 60 * 1_000;
+
+const COUNTS = `input, cache_read, cache_write_short, cache_write_long, output,
+  requests, incomplete`;
+
+const usageSchema = z.object({
   provider: providerSchema,
   model: z.string(),
   rate: z.enum(RATES),
@@ -30,6 +37,11 @@ const rowSchema = z.object({
   incomplete: z.number(),
 });
 
+const rowSchema = usageSchema.extend({
+  day: z.string(),
+  account_id: z.string(),
+});
+
 const bumpRowSchema = z.object({
   accountId: z.string(),
   usd: z.number(),
@@ -39,9 +51,7 @@ const bumpRowSchema = z.object({
 
 export type Bump = z.infer<typeof bumpRowSchema>;
 
-export interface SpendRow {
-  day: string;
-  accountId: string;
+export interface ModelSpend {
   provider: PoolProvider;
   model: string;
   rate: (typeof RATES)[number];
@@ -52,8 +62,37 @@ export interface SpendRow {
   priced: boolean;
 }
 
+export interface SpendRow extends ModelSpend {
+  day: string;
+  accountId: string;
+}
+
+function priced(row: z.infer<typeof usageSchema>): ModelSpend {
+  const tokens = {
+    input: row.input,
+    cacheRead: row.cache_read,
+    cacheWriteShort: row.cache_write_short,
+    cacheWriteLong: row.cache_write_long,
+    output: row.output,
+  };
+  return {
+    provider: row.provider,
+    model: row.model,
+    rate: row.rate,
+    tokens,
+    requests: row.requests,
+    incompleteRequests: row.incomplete,
+    usd: costUsd(row.provider, row.model, row.rate, tokens),
+    priced: row.model === UNMETERED_MODEL || isPriced(row.provider, row.model),
+  };
+}
+
 export class SpendStore {
-  constructor(private readonly db: Database) {
+  /** `endOfDay` gives a time to usage that was recorded with only its day. */
+  constructor(
+    private readonly db: Database,
+    endOfDay: (day: string) => number,
+  ) {
     // Not in QUOTA_MIGRATIONS: bb numbers that list by position, so an entry
     // of ours would take the number of upstream's next migration.
     db.exec(`CREATE TABLE IF NOT EXISTS caps_usage (
@@ -79,9 +118,43 @@ export class SpendStore {
       expires_at INTEGER NOT NULL,
       note TEXT
     )`);
+    db.transaction(() => this.addRecentTable(endOfDay))();
+  }
+
+  /** The same usage by time, because a limit window can start at any time. */
+  private addRecentTable(endOfDay: (day: string) => number): void {
+    const known = this.db
+      .prepare("SELECT 1 FROM sqlite_master WHERE name = 'caps_recent'")
+      .get();
+    if (known !== undefined) return;
+    this.db.exec(`CREATE TABLE caps_recent (
+      at INTEGER NOT NULL,
+      account_id TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      model TEXT NOT NULL,
+      rate TEXT NOT NULL,
+      input INTEGER NOT NULL,
+      cache_read INTEGER NOT NULL,
+      cache_write_short INTEGER NOT NULL,
+      cache_write_long INTEGER NOT NULL,
+      output INTEGER NOT NULL,
+      requests INTEGER NOT NULL,
+      incomplete INTEGER NOT NULL,
+      PRIMARY KEY (at, account_id, model, rate)
+    ) WITHOUT ROWID`);
+    const days = z
+      .array(z.object({ day: z.string() }))
+      .parse(this.db.prepare("SELECT DISTINCT day FROM caps_usage").all());
+    const copy = this.db.prepare(
+      `INSERT INTO caps_recent
+         SELECT ?, account_id, provider, model, rate, ${COUNTS}
+         FROM caps_usage WHERE day = ?`,
+    );
+    for (const { day } of days) copy.run(endOfDay(day), day);
   }
 
   record(
+    at: number,
     day: string,
     account: { id: string; provider: PoolProvider },
     usage: ResponseUsage,
@@ -100,12 +173,12 @@ export class SpendStore {
               output: 0,
             },
           ];
-    const add = this.db.prepare(
-      `INSERT INTO caps_usage (
-        day, account_id, provider, model, rate, input, cache_read,
-        cache_write_short, cache_write_long, output, requests, incomplete
+    const adder = (table: string, time: string) =>
+      this.db.prepare(
+        `INSERT INTO ${table} (
+        ${time}, account_id, provider, model, rate, ${COUNTS}
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT (day, account_id, model, rate) DO UPDATE SET
+      ON CONFLICT (${time}, account_id, model, rate) DO UPDATE SET
         input = input + excluded.input,
         cache_read = cache_read + excluded.cache_read,
         cache_write_short = cache_write_short + excluded.cache_write_short,
@@ -113,11 +186,12 @@ export class SpendStore {
         output = output + excluded.output,
         requests = requests + excluded.requests,
         incomplete = incomplete + excluded.incomplete`,
-    );
+      );
+    const addDay = adder("caps_usage", "day");
+    const addRecent = adder("caps_recent", "at");
     this.db.transaction(() => {
       for (const [index, entry] of entries.entries()) {
-        add.run(
-          day,
+        const values = [
           account.id,
           account.provider,
           entry.model,
@@ -129,8 +203,13 @@ export class SpendStore {
           entry.output,
           index === 0 ? 1 : 0,
           index === 0 && !usage.complete ? 1 : 0,
-        );
+        ];
+        addDay.run(day, ...values);
+        addRecent.run(at, ...values);
       }
+      this.db
+        .prepare("DELETE FROM caps_recent WHERE at < ?")
+        .run(at - RECENT_MS);
     })();
   }
 
@@ -180,27 +259,31 @@ export class SpendStore {
         )
         .all(firstDay, endDay, accountId ?? null, accountId ?? null),
     );
-    return rows.map((row) => {
-      const tokens = {
-        input: row.input,
-        cacheRead: row.cache_read,
-        cacheWriteShort: row.cache_write_short,
-        cacheWriteLong: row.cache_write_long,
-        output: row.output,
-      };
-      return {
-        day: row.day,
-        accountId: row.account_id,
-        provider: row.provider,
-        model: row.model,
-        rate: row.rate,
-        tokens,
-        requests: row.requests,
-        incompleteRequests: row.incomplete,
-        usd: costUsd(row.provider, row.model, row.rate, tokens),
-        priced:
-          row.model === UNMETERED_MODEL || isPriced(row.provider, row.model),
-      };
-    });
+    return rows.map((row) => ({
+      ...priced(row),
+      day: row.day,
+      accountId: row.account_id,
+    }));
+  }
+
+  /** What one account used since `from`, at most `RECENT_MS` ago. */
+  since(accountId: string, from: number): ModelSpend[] {
+    return z
+      .array(usageSchema)
+      .parse(
+        this.db
+          .prepare(
+            `SELECT provider, model, rate,
+               SUM(input) AS input, SUM(cache_read) AS cache_read,
+               SUM(cache_write_short) AS cache_write_short,
+               SUM(cache_write_long) AS cache_write_long,
+               SUM(output) AS output, SUM(requests) AS requests,
+               SUM(incomplete) AS incomplete
+             FROM caps_recent WHERE at >= ? AND account_id = ?
+             GROUP BY provider, model, rate ORDER BY model, rate`,
+          )
+          .all(from, accountId),
+      )
+      .map(priced);
   }
 }

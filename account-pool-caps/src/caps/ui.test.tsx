@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import {
   spendReportMethod,
@@ -8,8 +8,36 @@ import {
   type SpendReport,
 } from "./contract.js";
 
+type Limit = AccountSpend["limits"][number];
+
 const app = await loadPluginApp(() => import("../../app"));
 afterEach(() => cleanup());
+beforeEach(() => {
+  vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-26T18:00:00Z"));
+});
+
+function limit(
+  windowMinutes: number,
+  utilization: number,
+  resetAt: number | null,
+  spentUsd: number,
+): Limit {
+  return {
+    windowMinutes,
+    utilization,
+    startsAt: resetAt === null ? null : resetAt - windowMinutes * 60_000,
+    resetAt,
+    spend:
+      resetAt === null
+        ? null
+        : {
+            spentUsd,
+            requests: 5,
+            incompleteRequests: 0,
+            unpricedModels: [],
+          },
+  };
+}
 
 function account(overrides: Partial<AccountSpend> = {}): AccountSpend {
   return {
@@ -19,7 +47,7 @@ function account(overrides: Partial<AccountSpend> = {}): AccountSpend {
     enabled: true,
     active: true,
     status: "ready",
-    limits: [{ windowMinutes: 300, utilization: 0.21 }],
+    limits: [limit(300, 0.21, null, 0)],
     weeklyCapUsd: 100,
     bumps: [],
     bumpUsd: 0,
@@ -87,7 +115,7 @@ describe("sidebar footer", () => {
       { dismiss: vi.fn() },
       { rpc: { [spendReportMethod]: () => report(accounts) } },
     );
-    await waitFor(() => view.getByText(/The week ends/u));
+    await waitFor(() => view.getByText(/Percent used/u));
     return {
       view,
       percent: (name: string) =>
@@ -105,8 +133,8 @@ describe("sidebar footer", () => {
     effectiveCapUsd: null,
     spentUsd: 428,
     limits: [
-      { windowMinutes: 300, utilization: 0.41 },
-      { windowMinutes: 10_080, utilization: 0.78 },
+      limit(300, 0.41, Date.parse("2026-12-26T21:30:00Z"), 12),
+      limit(10_080, 0.78, Date.parse("2026-12-31T21:00:00Z"), 311),
     ],
   });
 
@@ -118,7 +146,6 @@ describe("sidebar footer", () => {
     ]);
     view.getByText("Active, stage 1");
     view.getByText("Weekly cap reached");
-    view.getByText(/The week ends Mon,? 12:00\sAM/u);
     expect(view.queryByText("Off")).toBeNull();
     expect(view.queryByText(/\$/u)).toBeNull();
     expect(percent("First weekly cap")).toBe("25");
@@ -127,20 +154,33 @@ describe("sidebar footer", () => {
     view.getByText("101%");
   });
 
-  it("shows a subscription's limits, and its API cost on hover", async () => {
+  it("shows the time until each limit and each cap resets", async () => {
+    const { view } = await renderFooter([SUBSCRIPTION, account()]);
+    view.getByText("3h 30m");
+    view.getByText("5d 3h");
+    view.getByText("1d 13h");
+    expect(view.queryByText(/week ends/u)).toBeNull();
+  });
+
+  it("shows a subscription's limits, and the API cost of each on hover", async () => {
     const { view, percent, hover } = await renderFooter([SUBSCRIPTION]);
     expect(percent("Subscription 5h limit")).toBe("41");
     expect(percent("Subscription 7d limit")).toBe("78");
     expect(view.queryByText("Cap")).toBeNull();
-    expect(await hover("Subscription")).toBe(
-      "$428.00 this week if paid through the API",
+    const text = await hover("Subscription");
+    expect(text).toMatch(
+      /5h limit: 41% used, \$12\.00 if paid through the API, resets Sat, Dec 26, 2:30\sPM MST/u,
     );
+    expect(text).toMatch(
+      /7d limit: 78% used, \$311\.00 if paid through the API, resets Thu, Dec 31, 2:00\sPM MST/u,
+    );
+    expect(text).not.toContain("428");
   });
 
   it("shows spend, cap and what was not counted on hover", async () => {
     const { hover } = await renderFooter([CAPPED]);
-    expect(await hover("Second")).toBe(
-      "$101.50 of $100.00 this week2 of 5 requests ended before their final usage",
+    expect(await hover("Second")).toMatch(
+      /^Cap: \$101\.50 of \$100\.00, resets Mon, Dec 28, 12:00\sAM MST2 of 5 requests ended before their final usage$/u,
     );
   });
 
@@ -157,7 +197,7 @@ describe("sidebar footer", () => {
             report([current, { ...CAPPED, status: "error" }]),
           "account.refreshUsage": (input: unknown) => {
             calls.push(input);
-            current = { ...current, limits: [{ windowMinutes: 300, utilization: 0.6 }] };
+            current = { ...current, limits: [limit(300, 0.6, null, 0)] };
             return { account: null };
           },
         },
@@ -165,7 +205,9 @@ describe("sidebar footer", () => {
     );
     await waitFor(() => view.getByText("25%"));
     current = account({ spentUsd: 40 });
-    const button = view.getByRole("button", { name: "Refresh cost and limits" });
+    const button = view.getByRole("button", {
+      name: "Refresh cost and limits",
+    });
     fireEvent.click(button);
     await waitFor(() => view.getByText("40%"));
     await waitFor(() => view.getByText("60%"));
@@ -174,8 +216,13 @@ describe("sidebar footer", () => {
   });
 
   it("says when an account has neither a cap nor known limits", async () => {
-    const { view } = await renderFooter([{ ...SUBSCRIPTION, limits: [] }]);
+    const { view, hover } = await renderFooter([
+      { ...SUBSCRIPTION, limits: [] },
+    ]);
     view.getByText("No limits reported.");
+    expect(await hover("Subscription")).toMatch(
+      /^\$428\.00 if paid through the API, since Mon, Dec 21, 12:00\sAM MST$/u,
+    );
   });
 });
 
@@ -338,7 +385,7 @@ describe("weekly caps settings", () => {
       ]),
     });
     view.getByText("New conversations go to First: stage 1.");
-    view.getByText("$25.00 of $150.00 this week");
+    view.getByText(/Cap: \$25\.00 of \$150\.00, resets Mon, Dec 28/u);
     view.getByText(/Cap \$100\.00 \+ bumps \$50\.00 = \$150\.00 until Mon/u);
     view.getByText("+$50.00");
     view.getByText("launch");
