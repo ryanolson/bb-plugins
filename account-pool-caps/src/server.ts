@@ -55,6 +55,8 @@ import {
   RoutingStore,
 } from "./store.js";
 import { WeeklyCaps } from "./caps/weekly-caps.js"; // [weekly-caps]
+import { AccountPicks } from "./caps/picks.js"; // [weekly-caps]
+import { threadToken } from "./caps/thread-token.js"; // [weekly-caps]
 
 export interface AccountPoolPluginOptions {
   fetch?: typeof fetch;
@@ -172,8 +174,21 @@ export function createAccountPoolPlugin(
       options.fetch === undefined ? createUpstreamTransport() : null;
     const upstreamFetch = options.fetch ?? transport?.fetch;
     const caps = await WeeklyCaps.create(bb, db, now); // [weekly-caps]
+    // [weekly-caps]
+    const picks = new AccountPicks(bb, db, {
+      listAccounts: () => operations.list(),
+      cappedUntil: (accountId) => caps.cappedUntil(accountId, now()),
+      notRouted: async (provider, threadId) => {
+        if (threadId !== null && (await routing.isBypassed(threadId)))
+          return "bypassed";
+        if (!(await operations.isRoutingEnabled(provider))) return "off";
+        return proxyingParent() === null ? null : "parent";
+      },
+    });
     const hub = createHub({
       caps, // [weekly-caps]
+      pickedAccount: (threadId, provider) =>
+        picks.accountFor(threadId, provider), // [weekly-caps]
       accounts,
       quotas,
       affinity: new PoolAffinityStore(db),
@@ -294,6 +309,7 @@ export function createAccountPoolPlugin(
       return hub.retryAvailability(
         provider.data,
         modelFamily(request.data.execution.model),
+        picks.accountFor(input.threadId, provider.data), // [weekly-caps]
       );
     };
     bb.rpc.register(
@@ -312,6 +328,7 @@ export function createAccountPoolPlugin(
     );
     registerPoolCli(bb, operations, login, codexLogin, config, caps); // [weekly-caps]
     caps.registerRpc(() => operations.list()); // [weekly-caps]
+    picks.register(); // [weekly-caps]
     const canServe = async (provider: PoolProvider): Promise<boolean> => {
       if (!(await operations.isRoutingEnabled(provider))) return false;
       if (proxyingParent() !== null && availability !== null) {
@@ -365,7 +382,11 @@ export function createAccountPoolPlugin(
         const { threadId } = context;
         const bypassed =
           threadId !== null && (await routing.isBypassed(threadId));
-        if (!bypassed && (await canServe(provider))) {
+        // [weekly-caps] A picked thread always asks the hub, which answers with
+        // a clear error when it cannot serve, instead of using a local login.
+        const picked =
+          threadId !== null && picks.accountFor(threadId, provider) !== null;
+        if (!bypassed && (picked || (await canServe(provider)))) {
           const token = await hubTokens.forHost(context.hostId);
           if (threadId !== null) {
             await bb.storage.kv.set(`retry-route:${threadId}`, provider);
@@ -373,7 +394,10 @@ export function createAccountPoolPlugin(
               await routing.recordRouted(threadId, context.hostId);
             }
           }
-          return [...(await serving(token)), ...markerEntries(token)];
+          return [
+            ...(await serving(picked ? threadToken(token, threadId) : token)), // [weekly-caps]
+            ...markerEntries(token),
+          ];
         }
         if (threadId !== null) {
           await bb.storage.kv.delete(`retry-route:${threadId}`);

@@ -4,6 +4,9 @@ import {
   accountCapInputSchema,
   bumpInputSchema,
   capsPolicySchema,
+  pickInputSchema,
+  pickOptionsInputSchema,
+  pickOptionsSchema,
   policyInputSchema,
   spendReportMethod,
   spendReportSchema,
@@ -22,4 +25,12 @@ export const capsRpcContract = defineRpcContract({
   "caps.bump": { input: bumpInputSchema, output: z.null() },
   "caps.setStages": { input: stagesInputSchema, output: z.null() },
   "caps.setPolicy": { input: policyInputSchema, output: capsPolicySchema },
+});
+
+export const picksRpcContract = defineRpcContract({
+  "picks.options": {
+    input: pickOptionsInputSchema,
+    output: pickOptionsSchema.nullable(),
+  },
+  "picks.set": { input: pickInputSchema, output: z.null() },
 });
