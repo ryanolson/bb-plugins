@@ -77,8 +77,9 @@ A person can pick one pooled account for a thread with the account control in
 the message box. That thread presents `<token>.<thread-id>`, and the hub uses
 only the picked account for it. When that account cannot serve, the request
 fails with an error that names the account; tell the person to change the
-account control. There is no CLI command for the pick, and a thread that you
-spawn starts on Auto.
+account control. There is no CLI command for the pick. A child thread
+starts on the account picked for its parent when both use the same provider.
+Every other thread that you spawn starts on Auto.
 Claude Code removes `ANTHROPIC_AUTH_TOKEN` from tool subprocesses in this mode,
 so route a nested `claude` explicitly with
 `ANTHROPIC_AUTH_TOKEN="$BB_ACCOUNT_POOL_PARENT_TOKEN" claude ...`.

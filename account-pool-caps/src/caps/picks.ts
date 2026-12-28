@@ -108,15 +108,23 @@ export class AccountPicks {
     const current =
       provider === null ? null : this.accountFor(thread.id, provider);
     // A queued message was decided when it was sent, and so was a retry.
-    const picked =
+    const named =
       context.queuedMessages.length === 0 &&
       (context.initiator === "user" || thread.status === "pending")
         ? this.pickedIn(context)
         : [];
+    const inherited =
+      provider !== null && current === null && named.length === 0
+        ? this.inheritedBy(context, provider)
+        : null;
+    const picked = inherited === null ? named : [inherited];
     if (current === null && picked.length === 0) return { action: "proceed" };
     const reject = (message: string): MessageDispatchHookDecision => ({
       action: "reject",
-      message,
+      message:
+        inherited === null
+          ? message
+          : `${message} A child thread starts on the account of its parent thread, so change it there.`,
     });
     if (provider === null)
       return reject(
@@ -136,7 +144,10 @@ export class AccountPicks {
       return reject(
         "The account in a message counts only when it starts a thread. Remove it, and use the account control below the message to change this thread.",
       );
-    const account = await this.enabledAccount(accountId);
+    const account = await this.enabledAccount(accountId).catch(
+      (error: Error) => error,
+    );
+    if (account instanceof Error) return reject(account.message);
     if (account.provider !== provider)
       return reject(
         `"${account.label}" is a ${PROVIDER_NAME[account.provider]} account, and this thread uses ${PROVIDER_NAME[provider]}. Pick another account or Auto.`,
@@ -145,6 +156,25 @@ export class AccountPicks {
     if (capped !== null) return reject(capped);
     this.store(thread.id, provider, accountId);
     return { action: "proceed" };
+  }
+
+  /**
+   * The account of the parent thread, for the first message of a child. While
+   * that message waits in the queue the child stays pending, and a person can
+   * already set it to Auto, so later messages do not inherit again. A fork has
+   * a source and no parent.
+   */
+  private inheritedBy(
+    { parentThreadId, queuedMessages, thread }: MessageDispatchHookContext,
+    provider: PoolProvider,
+  ): string | null {
+    const first =
+      thread.status === "pending" &&
+      thread.queuedMessageCount === 0 &&
+      queuedMessages.length === 0;
+    return first && parentThreadId !== null
+      ? this.accountFor(parentThreadId, provider)
+      : null;
   }
 
   private pickedIn({ input }: MessageDispatchHookContext): string[] {

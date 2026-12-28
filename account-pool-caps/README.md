@@ -28,7 +28,8 @@ The message box has an account control for Claude Code and Codex. **Auto** is th
 
 - A picked account ignores the order and the percentages of the stages. It still obeys its weekly cap, and its spend is counted.
 - When the picked account cannot serve, the request fails with the reason. The pooler never uses another account instead. If the account is already at its cap, bb does not start the thread and keeps your message, and you cannot move a running thread to it.
-- The pick stays with the thread and with the subagents inside it. A new bb thread, a fork, and a handoff to another provider start on Auto.
+- The pick stays with the thread and with the subagents inside it. A fork and a handoff to another provider start on Auto.
+- A child thread starts on the account picked for its parent, and so do its own children. If that account cannot serve, the child does not start. A child keeps its account when you change the parent later, and you can change the child itself. A child of the other provider starts on Auto, because the parent's account cannot serve it.
 - You can change the account of a running thread between turns. The next message uses it. If the new account belongs to another organization, the model can lose its earlier reasoning, or the provider can refuse the conversation. bb warns you first.
 - Back on Auto, a conversation stays on its account until normal routing moves it.
 - `--pinned-conversations finish` also applies to a picked thread: a conversation that is running when its account reaches the cap can finish there.

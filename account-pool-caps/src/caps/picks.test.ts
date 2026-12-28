@@ -332,6 +332,128 @@ describe("picking an account for a new thread", () => {
   });
 });
 
+describe("a child thread", () => {
+  const childOf = (parentThreadId: string, thread = {}) => ({
+    initiator: "agent" as const,
+    parentThreadId,
+    thread: { parentThreadId, ...thread },
+  });
+
+  it.each(["claude", "codex"] as const)(
+    "starts on the account picked for its %s parent, at any depth",
+    async (provider) => {
+      const providerId = AGENT[provider];
+      const pool = await createPool({ threads: { thr_parent: providerId } });
+      await pool.pick("thr_parent", pool.ids[`${provider}-2`]!);
+      for (const [child, parent] of [
+        ["thr_child", "thr_parent"],
+        ["thr_grandchild", "thr_child"],
+      ] as const)
+        expect(
+          await pool.send(child, [], childOf(parent, { providerId })),
+        ).toEqual({ action: "proceed" });
+      await pool.ask("thr_child", provider);
+      await pool.ask("thr_grandchild", provider);
+      expect(pool.served).toEqual([`${provider}-2`, `${provider}-2`]);
+    },
+  );
+
+  it("starts on Auto under a parent on Auto, or with the other provider", async () => {
+    const pool = await createPool();
+    await pool.pick("thr_parent", pool.ids["claude-2"]!);
+    await pool.send("thr_auto", [], childOf("thr_other"));
+    await pool.send(
+      "thr_codex",
+      [],
+      childOf("thr_parent", { providerId: "codex" }),
+    );
+    await pool.ask("thr_auto");
+    await pool.ask("thr_codex", "codex");
+    expect(pool.served).toEqual(["claude-1", "codex-1"]);
+  });
+
+  it("keeps an account named in its own message", async () => {
+    const pool = await createPool();
+    await pool.pick("thr_parent", pool.ids["claude-2"]!);
+    await pool.send(
+      "thr_child",
+      [pool.ids["claude-1"]!],
+      childOf("thr_parent"),
+    );
+    await pool.ask("thr_child");
+    expect(pool.served).toEqual(["claude-1"]);
+  });
+
+  /**
+   * The first message of a child can wait in the queue, for a time or for a
+   * free slot, while the thread stays pending. Every later message then runs
+   * the hook on a pending thread again, and must not bring back the parent's
+   * account after a person set the child to Auto.
+   */
+  it("takes the account only with its first message", async () => {
+    const pool = await createPool();
+    await pool.pick("thr_parent", pool.ids["claude-2"]!);
+    await pool.send("thr_child", [], childOf("thr_parent"));
+    await pool.pick("thr_child", null);
+    await pool.send(
+      "thr_child",
+      [],
+      childOf("thr_parent", { queuedMessageCount: 1 }),
+    );
+    await pool.send("thr_child", [], {
+      ...childOf("thr_parent"),
+      queuedMessages: [makeQueueEntry()],
+    });
+    await pool.ask("thr_child");
+    expect(pool.served).toEqual(["claude-1"]);
+  });
+
+  it("does not move a running child when its parent gets an account", async () => {
+    const pool = await createPool();
+    await pool.send("thr_child", [], childOf("thr_parent"));
+    await pool.pick("thr_parent", pool.ids["claude-2"]!);
+    expect(
+      await pool.send(
+        "thr_child",
+        [],
+        childOf("thr_parent", { status: "idle" }),
+      ),
+    ).toEqual({ action: "proceed" });
+    await pool.ask("thr_child");
+    expect(pool.served).toEqual(["claude-1"]);
+  });
+
+  it("keeps its account when the parent changes later", async () => {
+    const pool = await createPool();
+    await pool.pick("thr_parent", pool.ids["claude-2"]!);
+    await pool.send("thr_child", [], childOf("thr_parent"));
+    await pool.pick("thr_parent", pool.ids["claude-1"]!);
+    await pool.ask("thr_child");
+    expect(pool.served).toEqual(["claude-2"]);
+  });
+
+  it("does not start when the parent's account cannot serve", async () => {
+    const pool = await createPool();
+    const accountId = pool.ids["claude-2"]!;
+    await pool.behavior.callRpc("caps.setAccount", {
+      accountId,
+      weeklyCapUsd: 1,
+    });
+    await pool.pick("thr_parent", accountId);
+    await pool.ask("thr_parent");
+    const start = () => pool.send("thr_child", [], childOf("thr_parent"));
+    const refused = (reason: string) => ({
+      action: "reject",
+      message: expect.stringMatching(
+        new RegExp(`"claude 2" ${reason}.*account of its parent thread`),
+      ),
+    });
+    expect(await start()).toEqual(refused("reached its weekly cap"));
+    await pool.behavior.callRpc("account.disable", { id: accountId });
+    expect(await start()).toEqual(refused("is turned off"));
+  });
+});
+
 describe("a picked thread in the hub", () => {
   it.each(["claude", "codex"] as const)(
     "uses only its account on %s, and other threads never follow it",
