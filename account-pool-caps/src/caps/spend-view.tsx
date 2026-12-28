@@ -7,6 +7,7 @@ import {
   type AccountSpend,
   type SpendReport,
 } from "./contract.js";
+import { followsCapWeek, limitUses, mainSpend } from "./limits.js";
 import type { spendRpcContract } from "./rpc.js";
 
 /** Spend changes with every response, which publishes nothing on its own. */
@@ -55,10 +56,12 @@ export function formatUsd(value: number): string {
   }).format(value);
 }
 
-/** A time of this week, in the time zone of the caps. */
+/** In the time zone of the caps, which the text names. */
 export function formatTime(time: number, report: SpendReport): string {
   return new Intl.DateTimeFormat(undefined, {
     weekday: "short",
+    month: "short",
+    day: "numeric",
     hour: "numeric",
     minute: "2-digit",
     timeZone: report.policy.timeZone,
@@ -66,35 +69,38 @@ export function formatTime(time: number, report: SpendReport): string {
   }).format(time);
 }
 
-export function spendLabel(account: AccountSpend): string {
+/** The time left, such as `3d 13h`, `4h 59m` or `12m`. */
+export function formatTimeLeft(until: number): string {
+  const minutes = Math.max(1, Math.ceil((until - Date.now()) / 60_000));
+  const hours = Math.floor(minutes / 60);
+  if (hours >= 24) return `${Math.floor(hours / 24)}d ${hours % 24}h`;
+  return hours > 0 ? `${hours}h ${minutes % 60}m` : `${minutes}m`;
+}
+
+/** The cap and each limit window, with its own dollars and its own reset. */
+export function spendLines(
+  account: AccountSpend,
+  report: SpendReport,
+): string[] {
+  const resets = (at: number) => `resets ${formatTime(at, report)}`;
+  const { effectiveCapUsd: cap } = account;
   const spent = formatUsd(account.spentUsd);
-  return account.effectiveCapUsd === null
-    ? spent
-    : `${spent} of ${formatUsd(account.effectiveCapUsd)}`;
-}
-
-const MINUTES_PER_DAY = 1_440;
-
-export interface LimitUse {
-  window: string;
-  percent: number;
-}
-
-/** The provider limit windows whose use is known. */
-export function limitUses(account: AccountSpend): LimitUse[] {
-  return account.limits.flatMap(({ windowMinutes, utilization }) =>
-    utilization === null || windowMinutes === null
-      ? []
-      : [
-          {
-            window:
-              windowMinutes % MINUTES_PER_DAY === 0
-                ? `${windowMinutes / MINUTES_PER_DAY}d`
-                : `${Math.round(windowMinutes / 60)}h`,
-            percent: Math.round(utilization * 100),
-          },
-        ],
-  );
+  const week =
+    cap === null
+      ? `${spent} if paid through the API, since ${formatTime(report.weekStartsAt, report)}`
+      : `Cap: ${spent} of ${formatUsd(cap)}, ${resets(report.weekEndsAt)}`;
+  return [
+    ...(followsCapWeek(account) ? [week] : []),
+    ...limitUses(account).map(({ window, percent, resetAt, spend }) =>
+      [
+        `${window} limit: ${percent}% used`,
+        ...(spend === null
+          ? []
+          : [`${formatUsd(spend.spentUsd)} if paid through the API`]),
+        ...(resetAt === null ? [] : [resets(resetAt)]),
+      ].join(", "),
+    ),
+  ];
 }
 
 /** How full the account is by each measure that a stage looks at. */
@@ -102,24 +108,23 @@ export function usageLabels(account: AccountSpend): string[] {
   const { weeklyCapUsd: cap, spentUsd } = account;
   return [
     ...(cap === null ? [] : [`${Math.round((spentUsd / cap) * 100)}% of cap`]),
-    ...limitLabels(account),
+    ...limitUses(account).map(({ window, percent, resetAt }) =>
+      resetAt === null
+        ? `${window} ${percent}%`
+        : `${window} ${percent}% (resets in ${formatTimeLeft(resetAt)})`,
+    ),
   ];
-}
-
-export function limitLabels(account: AccountSpend): string[] {
-  return limitUses(account).map(
-    ({ window, percent }) => `${window} ${percent}%`,
-  );
 }
 
 /** Why the number can be off, or null when every request was fully counted. */
 export function spendCaveat(account: AccountSpend): string | null {
+  const { incompleteRequests, requests, unpricedModels } = mainSpend(account);
   const parts = [
-    account.incompleteRequests > 0
-      ? `${account.incompleteRequests} of ${account.requests} requests ended before their final usage`
+    incompleteRequests > 0
+      ? `${incompleteRequests} of ${requests} requests ended before their final usage`
       : null,
-    account.unpricedModels.length > 0
-      ? `highest price used for ${account.unpricedModels.join(", ")}`
+    unpricedModels.length > 0
+      ? `highest price used for ${unpricedModels.join(", ")}`
       : null,
   ].filter((part) => part !== null);
   return parts.length === 0 ? null : parts.join("; ");

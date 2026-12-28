@@ -110,6 +110,19 @@ const bumpSchema = z
   .object({ at: z.number(), usd: z.number(), note: z.string().nullable() })
   .strict();
 
+const spendTotalsSchema = z
+  .object({
+    spentUsd: z.number(),
+    requests: z.number(),
+    /** Responses that ended before their final usage; spend may be low. */
+    incompleteRequests: z.number(),
+    /** Models without a list price, counted at the highest price instead. */
+    unpricedModels: z.array(z.string()),
+  })
+  .strict();
+
+export type SpendTotals = z.infer<typeof spendTotalsSchema>;
+
 const accountSpendSchema = z
   .object({
     accountId: z.string().uuid(),
@@ -118,11 +131,19 @@ const accountSpendSchema = z
     enabled: z.boolean(),
     active: z.boolean(),
     status: accountSummarySchema.shape.status,
+    /**
+     * The provider's own limit windows. Each starts and resets at its own time,
+     * which has nothing to do with the week of the caps.
+     */
     limits: z.array(
       z
         .object({
           windowMinutes: z.number().nullable(),
           utilization: z.number().nullable(),
+          startsAt: z.number().nullable(),
+          resetAt: z.number().nullable(),
+          /** Spend since `startsAt`, or null when that is not known. */
+          spend: spendTotalsSchema.nullable(),
         })
         .strict(),
     ),
@@ -133,7 +154,6 @@ const accountSpendSchema = z
     bumpUsd: z.number(),
     /** What stops the account this week: the cap plus the bumps. */
     effectiveCapUsd: z.number().nullable(),
-    spentUsd: z.number(),
     /** When the cap lifts, or null while the account is under its cap. */
     cappedUntil: z.number().nullable(),
     tokens: z
@@ -144,11 +164,8 @@ const accountSpendSchema = z
         output: z.number(),
       })
       .strict(),
-    requests: z.number(),
-    /** Responses that ended before their final usage; spend may be low. */
-    incompleteRequests: z.number(),
-    /** Models without a list price, counted at the highest price instead. */
-    unpricedModels: z.array(z.string()),
+    /** In the week of the caps, like `tokens`. */
+    ...spendTotalsSchema.shape,
   })
   .strict();
 
@@ -172,6 +189,7 @@ export type ProviderRouting = z.infer<typeof providerRoutingSchema>;
 
 export const spendReportSchema = z
   .object({
+    /** The week of the caps. Provider limits have their own windows. */
     weekStartsAt: z.number(),
     weekEndsAt: z.number(),
     policy: capsPolicySchema,

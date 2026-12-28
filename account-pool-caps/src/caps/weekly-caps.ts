@@ -19,11 +19,17 @@ import {
   type CapsPolicyInput,
   type ProviderRouting,
   type SpendReport,
+  type SpendTotals,
   type Stage,
 } from "./contract.js";
 import type { HubCaps } from "./hub-hooks.js";
 import { capsRpcContract, spendRpcContract } from "./rpc.js";
-import { SpendStore, type Bump, type SpendRow } from "./spend-store.js";
+import {
+  SpendStore,
+  type Bump,
+  type ModelSpend,
+  type SpendRow,
+} from "./spend-store.js";
 import { defaultStages, placements } from "./stages.js";
 import {
   meterResponse,
@@ -44,6 +50,17 @@ function micros(usd: number): number {
   return Math.round(usd * 1_000_000) / 1_000_000;
 }
 
+function spendTotals(rows: readonly ModelSpend[]): SpendTotals {
+  return {
+    spentUsd: sum(rows, (row) => row.usd),
+    requests: sum(rows, (row) => row.requests),
+    incompleteRequests: sum(rows, (row) => row.incompleteRequests),
+    unpricedModels: [
+      ...new Set(rows.filter((row) => !row.priced).map((row) => row.model)),
+    ],
+  };
+}
+
 interface WeekTotals {
   firstDay: string;
   spentUsd: number;
@@ -62,14 +79,18 @@ export class WeeklyCaps implements HubCaps {
   private calendar: WeekCalendar;
   private thisWeek = new Map<string, WeekTotals>();
   private saving: Promise<void> = Promise.resolve();
+  private readonly spend: SpendStore;
 
   private constructor(
     private readonly bb: BbPluginApi,
-    private readonly spend: SpendStore,
+    db: ReturnType<BbPluginApi["storage"]["database"]>,
     private readonly now: () => number,
     private config: CapsConfig,
   ) {
     this.calendar = new WeekCalendar(config.timeZone, config.weekStartsOn);
+    this.spend = new SpendStore(db, (day) =>
+      Math.min(this.calendar.endOfDay(day), now()),
+    );
   }
 
   static async create(
@@ -80,7 +101,7 @@ export class WeeklyCaps implements HubCaps {
     const config = capsConfigSchema.parse(
       (await bb.storage.kv.get(CONFIG_KEY)) ?? {},
     );
-    return new WeeklyCaps(bb, new SpendStore(db), now, config);
+    return new WeeklyCaps(bb, db, now, config);
   }
 
   restrict(quota: AccountQuota, now: number, pinned: boolean): AccountQuota {
@@ -303,7 +324,7 @@ export class WeeklyCaps implements HubCaps {
       {
         experimental_discoverable: true,
         experimental_description:
-          "Estimated spend this week and weekly cap of each Account Pooler account.",
+          "Estimated spend, weekly cap and provider limit windows of each Account Pooler account.",
       },
     );
     this.bb.rpc.register(capsRpcContract, {
@@ -339,15 +360,27 @@ export class WeeklyCaps implements HubCaps {
       status: account.status,
       limits: account.limitWindows
         .filter(({ resetAt }) => resetAt === null || resetAt > now)
-        .map(({ windowMinutes, utilization }) => ({
-          windowMinutes,
-          utilization,
-        })),
+        .map(({ windowMinutes, utilization, resetAt }) => {
+          const startsAt =
+            resetAt === null || windowMinutes === null
+              ? null
+              : resetAt - windowMinutes * 60_000;
+          return {
+            windowMinutes,
+            utilization,
+            startsAt,
+            resetAt,
+            spend:
+              startsAt === null
+                ? null
+                : spendTotals(this.spend.since(account.id, startsAt)),
+          };
+        }),
       weeklyCapUsd: cap,
       bumps: bumps.map(({ at, usd, note }) => ({ at, usd, note })),
       bumpUsd,
       effectiveCapUsd: cap === null ? null : micros(cap + bumpUsd),
-      spentUsd: sum(rows, (row) => row.usd),
+      ...spendTotals(rows),
       cappedUntil: this.cappedUntil(account.id, now),
       tokens: {
         input: sum(rows, (row) => row.tokens.input),
@@ -358,11 +391,6 @@ export class WeeklyCaps implements HubCaps {
         ),
         output: sum(rows, (row) => row.tokens.output),
       },
-      requests: sum(rows, (row) => row.requests),
-      incompleteRequests: sum(rows, (row) => row.incompleteRequests),
-      unpricedModels: [
-        ...new Set(rows.filter((row) => !row.priced).map((row) => row.model)),
-      ],
     };
   }
 
@@ -370,7 +398,7 @@ export class WeeklyCaps implements HubCaps {
     try {
       const now = this.now();
       const wasCapped = this.cappedUntil(account.id, now) !== null;
-      this.spend.record(this.calendar.dayOf(now), account, usage);
+      this.spend.record(now, this.calendar.dayOf(now), account, usage);
       this.thisWeek.delete(account.id);
       if (wasCapped || this.cappedUntil(account.id, now) === null) return;
       this.bb.log.info(

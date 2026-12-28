@@ -16,14 +16,13 @@ import {
 } from "@/components/ui/tooltip";
 import type { accountPoolRpcContract } from "../rpc.js";
 import type { AccountSpend, SpendReport } from "./contract.js";
+import { limitUses } from "./limits.js";
 import {
   CapBar,
   capPercent,
-  formatTime,
-  formatUsd,
-  limitUses,
+  formatTimeLeft,
   spendCaveat,
-  spendLabel,
+  spendLines,
   UsageBar,
   useSpendReport,
 } from "./spend-view.js";
@@ -48,18 +47,23 @@ function stateLabel(
 function UsageRow({
   name,
   percent,
+  resetAt,
   children,
 }: {
   name: string;
   percent: number;
+  resetAt: number | null;
   children: ReactNode;
 }) {
   return (
-    <div className="grid h-4 grid-cols-[2rem_minmax(0,1fr)_2.25rem] items-center gap-x-2 text-2xs">
+    <div className="grid h-4 grid-cols-[2rem_minmax(0,1fr)_2.25rem_3rem] items-center gap-x-2 text-2xs">
       <span className="text-subtle-foreground">{name}</span>
       {children}
       <span className="text-right tabular-nums text-sidebar-foreground">
         {percent}%
+      </span>
+      <span className="text-right tabular-nums text-subtle-foreground">
+        {resetAt === null ? "–" : formatTimeLeft(resetAt)}
       </span>
     </div>
   );
@@ -105,12 +109,17 @@ function AccountRow({
               )}
             </div>
             {cap === null ? null : (
-              <UsageRow name="Cap" percent={cap}>
+              <UsageRow name="Cap" percent={cap} resetAt={report.weekEndsAt}>
                 <CapBar account={account} />
               </UsageRow>
             )}
-            {limits.map(({ window, percent }) => (
-              <UsageRow key={window} name={window} percent={percent}>
+            {limits.map(({ window, percent, resetAt }) => (
+              <UsageRow
+                key={window}
+                name={window}
+                percent={percent}
+                resetAt={resetAt}
+              >
                 <UsageBar
                   label={`${account.label} ${window} limit`}
                   percent={percent}
@@ -125,11 +134,11 @@ function AccountRow({
           </div>
         </TooltipTrigger>
         <TooltipContent side="right">
-          <p className="tabular-nums">
-            {cap === null
-              ? `${formatUsd(account.spentUsd)} this week if paid through the API`
-              : `${spendLabel(account)} this week`}
-          </p>
+          {spendLines(account, report).map((line) => (
+            <p key={line} className="tabular-nums">
+              {line}
+            </p>
+          ))}
           {caveat === null ? null : <p>{caveat}</p>}
         </TooltipContent>
       </Tooltip>
@@ -222,8 +231,8 @@ export function AccountPoolFooter({
               ))}
             </ul>
             <p className="text-2xs text-subtle-foreground">
-              Percent used. Hover for dollars, estimated at API prices. The week
-              ends {formatTime(report.weekEndsAt, report)}.
+              Percent used, and time until the reset. Hover for dollars,
+              estimated at API prices.
             </p>
           </TooltipProvider>
         )}

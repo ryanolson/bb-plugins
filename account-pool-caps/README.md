@@ -45,7 +45,7 @@ When a picked Codex account is at its provider's limit, or reaches its cap durin
 ## Caps and bumps
 
 ```sh
-bb pool caps                                    # spend, caps, bumps, stages, next account
+bb pool caps                                    # spend, caps, bumps, provider limits, stages, next account
 bb pool caps set <account-id> --usd 2500        # or --off
 bb pool caps bump <account-id> --usd 500 --note "Release week"
 bb pool caps bumps --weeks 4                    # every bump with its time and note
@@ -53,6 +53,8 @@ bb pool caps stages claude <a>:90 <b>,<c>:75 <a>   # or --default
 bb pool caps config --time-zone America/Los_Angeles --week-starts-on monday
 bb pool spend --weeks 4                         # tokens per day, account and model
 ```
+
+The week below is only for caps. A provider limit, such as the 7 days of a subscription, starts and resets at its own time, and each account has its own.
 
 No account has a cap until you set one. A bump raises one account's cap until the week ends and leaves the cap itself unchanged. A change of the week moves the end of the active bumps with it. A negative amount (`--usd=-100`) takes back an earlier bump of the same week.
 
@@ -64,13 +66,14 @@ No account has a cap until you set one. A bump raises one account's cap until th
 
 ## Sidebar footer
 
-Each account shows the percentage used: of its cap with this week's bumps, and of each provider limit window. Hover an account for the dollars. For a subscription they are the estimated cost at API prices, not a bill. The refresh button reads the spend again and asks the providers for their limits, except for an account in error.
+Each account shows the percentage used and the time until the reset: of its cap with this week's bumps, and of each provider limit window. Hover an account for the dollars and the reset times. For a subscription the dollars are the estimated cost at API prices since that limit window started, not a bill. The refresh button reads the spend again and asks the providers for their limits, except for an account in error.
 
 ## How spend is counted
 
-- The plugin reads the usage that the provider reports at the end of each response. It stores input, cache read, cache write and output tokens per account, model and day. It does not store prompts or replies.
+- The plugin reads the usage that the provider reports at the end of each response. It stores input, cache read, cache write and output tokens per account, model and day. It also keeps the time of each request for 35 days, to count the spend of a provider limit window from its exact start. It does not store prompts or replies.
 - `src/caps/prices.ts` turns the tokens into US dollars at API list prices, with the fast and long-prompt rates. A price change also applies to the weeks already recorded.
-- A subscription is not billed per token, so for those accounts the number is only a measure of use.
+- A subscription is not billed per token, so for those accounts the number is only a measure of use. It counts the requests that went through this pool, while the provider's percentage counts all use of the account.
+- Usage recorded before 2026-12-28 has a day but no time. It counts at the end of its day, so a window that started on that day can include a few hours too many.
 - A model without a price counts at the provider's highest price, and the report names it.
 - A response that is cancelled or fails before its end has no final usage. The report shows how many there were, because the spend is then too low.
 - Image generation, Codex search, and web search fees are not counted. A parent bb server counts the traffic that a nested server sends through it.

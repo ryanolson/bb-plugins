@@ -12,7 +12,7 @@ This plugin is a fork of bb's built-in Account Pooler. The upstream code is MIT 
 
 ## Hooks
 
-Our code lives in `src/caps/`. Every line it needs in an upstream file carries the comment `[weekly-caps]`: `grep -rn '\[weekly-caps\]' app.tsx src/*.ts`. The hub sees only the four functions in `src/caps/hub-hooks.ts`, the `pickedAccount` option, and `splitThreadToken()`. A hub that gets no `caps` and no `pickedAccount` option behaves as upstream's.
+Our code lives in `src/caps/`. Every line it needs in an upstream file carries the comment `[weekly-caps]`: `grep -rn '\[weekly-caps\]' *.tsx src/*.ts`. The hub sees only the four functions in `src/caps/hub-hooks.ts`, the `pickedAccount` option, and `splitThreadToken()`. A hub that gets no `caps` and no `pickedAccount` option behaves as upstream's.
 
 | File | Place | What the hook does |
 | --- | --- | --- |
@@ -30,6 +30,7 @@ Our code lives in `src/caps/`. Every line it needs in an upstream file carries t
 | `src/server.ts` | `contributeFor()` | Gives a picked thread its own token, also when no account can serve, so that it never uses a local login. |
 | `src/server.ts` | after the quota store, `createHub()`, `registerPoolCli()` | Creates the caps, passes them on, and registers their RPC methods. |
 | `src/cli.ts` | `registerPoolCli()` | Adds the `caps` and `spend` commands. |
+| `settings-section.tsx` | `resetLabel()` | Shows the time of a reset, not only its date. |
 | `app.tsx` | plugin definition | Adds the settings section and the sidebar footer item. |
 
 The other differences from upstream are mechanical:
@@ -40,7 +41,7 @@ The other differences from upstream are mechanical:
 
 These names stay upstream's, because other plugins and bb look them up: the RPC methods, `x-bb-account-pool-token`, the environment variables, and the `pool` command.
 
-The caps keep their own tables (`caps_usage`, `caps_bumps`, `caps_picks`) and their own key (`weekly-caps`). Do not add the tables to `QUOTA_MIGRATIONS`. bb numbers that list by position, so upstream's next migration would never run.
+The caps keep their own tables (`caps_usage`, `caps_recent`, `caps_bumps`, `caps_picks`) and their own key (`weekly-caps`). Do not add the tables to `QUOTA_MIGRATIONS`. bb numbers that list by position, so upstream's next migration would never run.
 
 ## Take a new upstream version
 

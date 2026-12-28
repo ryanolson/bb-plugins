@@ -338,24 +338,77 @@ describe("weekly caps in the hub", () => {
     expect((await pool.ask("b")).status).toBe(429);
   });
 
-  it("leaves limits out of the report once they were reset", async () => {
+  /** Replies cost $1 and report a 7d window that resets at `resetAt`. */
+  const withWeeklyLimit = (window: { resetAt: number }) => () =>
+    new Response(claudeEvents(1), {
+      headers: {
+        "content-type": "text/event-stream",
+        "anthropic-ratelimit-unified-7d-utilization": "0.9",
+        "anthropic-ratelimit-unified-7d-reset": String(window.resetAt / 1_000),
+        "anthropic-ratelimit-unified-7d-status": "allowed",
+      },
+    });
+  const DAY = 24 * 60 * 60 * 1_000;
+
+  it("counts a limit window from its own start, not from the cap week", async () => {
+    // The window ends an hour from now, in the middle of a cap week and a day.
+    const window = { resetAt: NOW + DAY / 24 };
     const pool = await createPool({
       accounts: 1,
-      reply: () =>
-        new Response(claudeEvents(1), {
-          headers: {
-            "content-type": "text/event-stream",
-            "anthropic-ratelimit-unified-5h-utilization": "0.9",
-            "anthropic-ratelimit-unified-5h-reset": String(NOW / 1_000 + 60),
-            "anthropic-ratelimit-unified-5h-status": "allowed",
-          },
-        }),
+      reply: withWeeklyLimit(window),
     });
     await finish(await pool.ask("a"));
-    const limits = async () => (await pool.report()).accounts[0]?.limits;
-    expect(await limits()).toEqual([{ windowMinutes: 300, utilization: 0.9 }]);
-    pool.advanceTo(NOW + 61_000);
-    expect(await limits()).toEqual([]);
+    const first = async () => (await pool.report()).accounts[0];
+    expect((await first())?.limits).toEqual([
+      {
+        windowMinutes: 10_080,
+        utilization: 0.9,
+        startsAt: window.resetAt - 7 * DAY,
+        resetAt: window.resetAt,
+        spend: {
+          spentUsd: 1,
+          requests: 1,
+          incompleteRequests: 0,
+          unpricedModels: [],
+        },
+      },
+    ]);
+
+    // The provider starts the next window on the same day and in the same week.
+    pool.advanceTo(window.resetAt + 1_000);
+    expect((await first())?.limits).toEqual([]);
+    window.resetAt += 7 * DAY;
+    await finish(await pool.ask("a"));
+    await finish(await pool.ask("a"));
+    expect((await first())?.limits[0]?.spend?.spentUsd).toBe(2);
+    expect((await first())?.spentUsd).toBe(3);
+
+    // The cap week ends inside the window, which keeps its spend.
+    pool.advanceTo(WEEK_END + 1_000);
+    expect((await first())?.limits[0]?.spend?.spentUsd).toBe(2);
+    expect((await first())?.spentUsd).toBe(0);
+    expect(await pool.cli("caps")).toContain(
+      `7d=90% $2.00 resets ${new Date(window.resetAt).toISOString()}`,
+    );
+  });
+
+  it("counts the days recorded before requests had a time", async () => {
+    const window = { resetAt: NOW + 3 * DAY };
+    const pool = await createPool({
+      accounts: 1,
+      reply: withWeeklyLimit(window),
+    });
+    await finish(await pool.ask("a"));
+    const { bb } = pool.host;
+    const db = bb.storage.database();
+    db.exec("DROP TABLE caps_recent");
+    const accounts = (await pool.status()).accounts;
+    const spent = async () => {
+      const caps = await WeeklyCaps.create(bb, db, () => NOW + DAY);
+      return caps.report(accounts).accounts[0]?.limits[0]?.spend?.spentUsd;
+    };
+    expect(await spent()).toBe(1);
+    expect(await spent()).toBe(1);
   });
 
   it("does not count token counting or failed requests", async () => {

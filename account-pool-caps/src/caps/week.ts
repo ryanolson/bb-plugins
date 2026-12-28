@@ -64,6 +64,11 @@ export class WeekCalendar {
     return `${parts.get("year")}-${parts.get("month")}-${parts.get("day")}`;
   }
 
+  /** The last instant whose local date is `day`. */
+  endOfDay(day: string): number {
+    return this.startOfDay(addDays(day, 1)) - 1;
+  }
+
   weekOf(now: number): Week {
     if (
       this.current !== null &&
