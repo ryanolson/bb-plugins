@@ -8,7 +8,7 @@ Keep a Claude Code or Codex thread running when one account hits its limit. The 
 - Live limit windows per account and model family in settings, and the same numbers from `bb pool status`.
 - An account control in the message box: leave a thread on Auto, or pick the pooled account that it uses. A picked account still obeys its weekly cap, and the thread never falls back to another account.
 - A routing switch per provider and a bypass per thread, so one thread can go straight to its own credentials.
-- Tokens counted per account, model and day, an estimated spend, and a weekly cap per account in US dollars. A capped account takes no new conversations until the week ends, and a bump raises its cap for one week. New conversations go through ordered stages of accounts, each with a percentage. The settings edit all of this, and the sidebar footer shows spend, caps and limits.
+- Tokens counted per account, model and day, an estimated spend, and a weekly cap per account in US dollars. A capped account takes no new conversations until the week ends, and a bump raises its cap for one week. New conversations go through ordered stages of accounts, each with a percentage. The settings edit all of this, and the sidebar footer shows how much of each cap and limit is used, with the dollars on hover and a refresh button.
 
 ## How it works
 

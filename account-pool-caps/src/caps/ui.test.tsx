@@ -80,34 +80,102 @@ const CAPPED = account({
 describe("sidebar footer", () => {
   const [footer] = app.experimentalSidebarFooterItems;
 
-  it("shows spend, caps and limits of the enabled accounts", async () => {
+  async function renderFooter(accounts: AccountSpend[]) {
     if (footer?.kind !== "disclosure") throw new Error("No footer disclosure.");
+    const view = renderSlot(
+      footer,
+      { dismiss: vi.fn() },
+      { rpc: { [spendReportMethod]: () => report(accounts) } },
+    );
+    await waitFor(() => view.getByText(/The week ends/u));
+    return {
+      view,
+      percent: (name: string) =>
+        view.getByRole("progressbar", { name }).getAttribute("aria-valuenow"),
+      hover: async (label: string) => {
+        fireEvent.pointerMove(view.getByText(label), { pointerType: "mouse" });
+        return (await view.findByRole("tooltip")).textContent;
+      },
+    };
+  }
+
+  const SUBSCRIPTION = account({
+    label: "Subscription",
+    weeklyCapUsd: null,
+    effectiveCapUsd: null,
+    spentUsd: 428,
+    limits: [
+      { windowMinutes: 300, utilization: 0.41 },
+      { windowMinutes: 10_080, utilization: 0.78 },
+    ],
+  });
+
+  it("shows caps and limits as percentages, without dollars", async () => {
+    const { view, percent } = await renderFooter([
+      account(),
+      CAPPED,
+      account({ accountId: "3", label: "Off", enabled: false }),
+    ]);
+    view.getByText("Active, stage 1");
+    view.getByText("Weekly cap reached");
+    view.getByText(/The week ends Mon,? 12:00\sAM/u);
+    expect(view.queryByText("Off")).toBeNull();
+    expect(view.queryByText(/\$/u)).toBeNull();
+    expect(percent("First weekly cap")).toBe("25");
+    expect(percent("First 5h limit")).toBe("21");
+    expect(percent("Second weekly cap")).toBe("100");
+    view.getByText("101%");
+  });
+
+  it("shows a subscription's limits, and its API cost on hover", async () => {
+    const { view, percent, hover } = await renderFooter([SUBSCRIPTION]);
+    expect(percent("Subscription 5h limit")).toBe("41");
+    expect(percent("Subscription 7d limit")).toBe("78");
+    expect(view.queryByText("Cap")).toBeNull();
+    expect(await hover("Subscription")).toBe(
+      "$428.00 this week if paid through the API",
+    );
+  });
+
+  it("shows spend, cap and what was not counted on hover", async () => {
+    const { hover } = await renderFooter([CAPPED]);
+    expect(await hover("Second")).toBe(
+      "$101.50 of $100.00 this week2 of 5 requests ended before their final usage",
+    );
+  });
+
+  it("reloads the cost and then the limits on refresh", async () => {
+    if (footer?.kind !== "disclosure") throw new Error("No footer disclosure.");
+    const calls: unknown[] = [];
+    let current = account();
     const view = renderSlot(
       footer,
       { dismiss: vi.fn() },
       {
         rpc: {
           [spendReportMethod]: () =>
-            report([
-              account(),
-              CAPPED,
-              account({ accountId: "3", label: "Off", enabled: false }),
-            ]),
+            report([current, { ...CAPPED, status: "error" }]),
+          "account.refreshUsage": (input: unknown) => {
+            calls.push(input);
+            current = { ...current, limits: [{ windowMinutes: 300, utilization: 0.6 }] };
+            return { account: null };
+          },
         },
       },
     );
-    await waitFor(() => view.getByText("$25.00 of $100.00"));
-    view.getByText("Active, stage 1");
-    view.getByText("5h 21%");
-    view.getByText("$101.50 of $100.00");
-    view.getByText("Weekly cap reached");
-    expect(view.queryByText("Off")).toBeNull();
-    view.getByText(/The week ends Mon,? 12:00\sAM/u);
-    expect(
-      view
-        .getByRole("progressbar", { name: "Second weekly cap" })
-        .getAttribute("aria-valuenow"),
-    ).toBe("100");
+    await waitFor(() => view.getByText("25%"));
+    current = account({ spentUsd: 40 });
+    const button = view.getByRole("button", { name: "Refresh cost and limits" });
+    fireEvent.click(button);
+    await waitFor(() => view.getByText("40%"));
+    await waitFor(() => view.getByText("60%"));
+    expect(calls).toEqual([{ accountId: FIRST }]);
+    await waitFor(() => expect(button).toHaveProperty("disabled", false));
+  });
+
+  it("says when an account has neither a cap nor known limits", async () => {
+    const { view } = await renderFooter([{ ...SUBSCRIPTION, limits: [] }]);
+    view.getByText("No limits reported.");
   });
 });
 

@@ -75,16 +75,26 @@ export function spendLabel(account: AccountSpend): string {
 
 const MINUTES_PER_DAY = 1_440;
 
-function limitLabel({
-  windowMinutes,
-  utilization,
-}: AccountSpend["limits"][number]): string | null {
-  if (utilization === null || windowMinutes === null) return null;
-  const window =
-    windowMinutes % MINUTES_PER_DAY === 0
-      ? `${windowMinutes / MINUTES_PER_DAY}d`
-      : `${Math.round(windowMinutes / 60)}h`;
-  return `${window} ${Math.round(utilization * 100)}%`;
+export interface LimitUse {
+  window: string;
+  percent: number;
+}
+
+/** The provider limit windows whose use is known. */
+export function limitUses(account: AccountSpend): LimitUse[] {
+  return account.limits.flatMap(({ windowMinutes, utilization }) =>
+    utilization === null || windowMinutes === null
+      ? []
+      : [
+          {
+            window:
+              windowMinutes % MINUTES_PER_DAY === 0
+                ? `${windowMinutes / MINUTES_PER_DAY}d`
+                : `${Math.round(windowMinutes / 60)}h`,
+            percent: Math.round(utilization * 100),
+          },
+        ],
+  );
 }
 
 /** How full the account is by each measure that a stage looks at. */
@@ -97,7 +107,9 @@ export function usageLabels(account: AccountSpend): string[] {
 }
 
 export function limitLabels(account: AccountSpend): string[] {
-  return account.limits.map(limitLabel).filter((item) => item !== null);
+  return limitUses(account).map(
+    ({ window, percent }) => `${window} ${percent}%`,
+  );
 }
 
 /** Why the number can be off, or null when every request was fully counted. */
@@ -113,6 +125,46 @@ export function spendCaveat(account: AccountSpend): string | null {
   return parts.length === 0 ? null : parts.join("; ");
 }
 
+/** How much of the cap and this week's bumps is spent, or null without a cap. */
+export function capPercent({
+  spentUsd,
+  effectiveCapUsd: cap,
+}: AccountSpend): number | null {
+  return cap === null ? null : Math.round((spentUsd / cap) * 100);
+}
+
+export function UsageBar({
+  label,
+  percent,
+  full = percent >= 100,
+  className,
+}: {
+  label: string;
+  percent: number;
+  full?: boolean;
+  className?: string;
+}) {
+  const shown = Math.min(100, percent);
+  return (
+    <div
+      role="progressbar"
+      aria-label={label}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={shown}
+      className={cn("h-1 overflow-hidden rounded-full bg-border", className)}
+    >
+      <div
+        className={cn(
+          "h-full rounded-full",
+          full ? "bg-destructive" : percent >= 80 ? "bg-warning" : "bg-primary",
+        )}
+        style={{ width: `${shown}%` }}
+      />
+    </div>
+  );
+}
+
 export function CapBar({
   account,
   className,
@@ -120,29 +172,13 @@ export function CapBar({
   account: AccountSpend;
   className?: string;
 }) {
-  const { spentUsd, effectiveCapUsd: cap } = account;
-  if (cap === null) return null;
-  const percent = Math.min(100, (spentUsd / cap) * 100);
-  return (
-    <div
-      role="progressbar"
-      aria-label={`${account.label} weekly cap`}
-      aria-valuemin={0}
-      aria-valuemax={100}
-      aria-valuenow={Math.round(percent)}
-      className={cn("h-1 overflow-hidden rounded-full bg-border", className)}
-    >
-      <div
-        className={cn(
-          "h-full rounded-full",
-          account.cappedUntil !== null
-            ? "bg-destructive"
-            : percent >= 80
-              ? "bg-warning"
-              : "bg-primary",
-        )}
-        style={{ width: `${percent}%` }}
-      />
-    </div>
+  const percent = capPercent(account);
+  return percent === null ? null : (
+    <UsageBar
+      label={`${account.label} weekly cap`}
+      percent={percent}
+      full={account.cappedUntil !== null}
+      className={className}
+    />
   );
 }
